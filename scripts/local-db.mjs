@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import pg from 'pg';
 import { getIncidentStore } from '../lib/festo/database.ts';
@@ -38,6 +38,15 @@ if (action === 'status') {
       run(binaries.initdb, ['-D', data, '-U', username, '--pwfile=' + passwordFile,
         '--auth=scram-sha-256', '--encoding=UTF8', '--locale=C']);
     } finally { unlinkSync(passwordFile); }
+  }
+  if (status().status === 0) {
+    const pidFile = join(data, 'postmaster.pid');
+    const runningPort = existsSync(pidFile)
+      ? Number(readFileSync(pidFile, 'utf8').split(/\r?\n/)[3]?.trim())
+      : NaN;
+    if (Number.isInteger(runningPort) && runningPort !== port) {
+      run(binaries.pg_ctl, ['-D', data, 'stop', '-m', 'fast', '-w']);
+    }
   }
   if (status().status !== 0) {
     run(binaries.pg_ctl, ['-D', data, '-l', join(root, 'postgres.log'), '-w',

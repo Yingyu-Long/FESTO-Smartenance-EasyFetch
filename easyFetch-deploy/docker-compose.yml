@@ -1,4 +1,4 @@
-services:
+333services:
   festo:
     image: easyfetch-app:1.0
     platform: linux/amd64
