@@ -10,19 +10,8 @@
     "file": "_next/static/chunks/rolldown-runtime-C60lm6uB.js",
     "name": "rolldown-runtime"
   },
-  "app/page.tsx": {
-    "file": "_next/static/chunks/page-COsBYu33.js",
-    "name": "page",
-    "src": "app/page.tsx",
-    "isDynamicEntry": true,
-    "imports": [
-      "_rolldown-runtime-C60lm6uB.js",
-      "virtual:vinext-app-browser-entry",
-      "_framework-D_rUT4EX.js"
-    ]
-  },
   "node_modules/vinext/dist/shims/internal/app-route-prefetch-policy.js": {
-    "file": "_next/static/chunks/app-route-prefetch-policy-D7hxOSNm.js",
+    "file": "_next/static/chunks/app-route-prefetch-policy-Djr4B4lB.js",
     "name": "app-route-prefetch-policy",
     "src": "node_modules/vinext/dist/shims/internal/app-route-prefetch-policy.js",
     "isDynamicEntry": true,
@@ -31,7 +20,7 @@
     ]
   },
   "node_modules/vinext/dist/shims/layout-segment-context.js": {
-    "file": "_next/static/chunks/layout-segment-context-BZFJ2Xj7.js",
+    "file": "_next/static/chunks/layout-segment-context-Blqxm5J5.js",
     "name": "layout-segment-context",
     "src": "node_modules/vinext/dist/shims/layout-segment-context.js",
     "isDynamicEntry": true,
@@ -42,7 +31,7 @@
     ]
   },
   "node_modules/vinext/dist/shims/streamed-icons.js": {
-    "file": "_next/static/chunks/streamed-icons-Bumrcy-j.js",
+    "file": "_next/static/chunks/streamed-icons-DNogeH_Z.js",
     "name": "streamed-icons",
     "src": "node_modules/vinext/dist/shims/streamed-icons.js",
     "isDynamicEntry": true,
@@ -51,8 +40,19 @@
       "_framework-D_rUT4EX.js"
     ]
   },
+  "src/app/page.tsx": {
+    "file": "_next/static/chunks/page-BAOA1Blk.js",
+    "name": "page",
+    "src": "src/app/page.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "_rolldown-runtime-C60lm6uB.js",
+      "virtual:vinext-app-browser-entry",
+      "_framework-D_rUT4EX.js"
+    ]
+  },
   "virtual:vinext-app-browser-entry": {
-    "file": "_next/static/chunks/index-DeIg-BMb.js",
+    "file": "_next/static/chunks/index-D_TM7fHw.js",
     "name": "index",
     "src": "virtual:vinext-app-browser-entry",
     "isEntry": true,
@@ -64,7 +64,7 @@
       "node_modules/vinext/dist/shims/internal/app-route-prefetch-policy.js",
       "virtual:vinext-app-browser-entry",
       "node_modules/vinext/dist/shims/layout-segment-context.js",
-      "app/page.tsx",
+      "src/app/page.tsx",
       "node_modules/vinext/dist/shims/streamed-icons.js"
     ]
   }

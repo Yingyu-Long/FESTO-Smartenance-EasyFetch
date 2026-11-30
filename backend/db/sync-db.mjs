@@ -1,5 +1,5 @@
-import { runScheduledSyncWithRetries } from '../lib/festo/auto-sync.ts';
-import { getIncidentStore } from '../lib/festo/database.ts';
+import { runScheduledSyncWithRetries } from '../../src/lib/festo/auto-sync.ts';
+import { getIncidentStore } from '../../src/lib/festo/database.ts';
 
 const controller = new AbortController();
 for (const sig of ['SIGINT', 'SIGTERM']) {

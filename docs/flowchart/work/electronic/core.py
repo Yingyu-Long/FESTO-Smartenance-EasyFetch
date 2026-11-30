@@ -3,9 +3,9 @@ import xml.etree.ElementTree as ET
 from xml.dom import minidom
 from PIL import Image, ImageDraw, ImageFont
 
-BASE = Path('/Users/albertlong/Documents/ChatGPT/FESTO')
-OUT = BASE / 'output'
-WORK = BASE / 'flowchart_work/electronic'
+WORK = Path(__file__).resolve().parent
+BASE = WORK.parents[1]
+OUT = BASE
 W, H = 2600, 1400
 FONT = '/System/Library/Fonts/STHeiti Light.ttc'
 

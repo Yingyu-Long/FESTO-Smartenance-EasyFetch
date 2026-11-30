@@ -4,9 +4,9 @@ from xml.dom import minidom
 from PIL import Image, ImageDraw, ImageFont
 import math, json
 
-BASE=Path('/Users/albertlong/Documents/ChatGPT/FESTO')
-BUILD=BASE/'flowchart_work/whiteboard_revision'
-OUT=BASE/'output'
+BUILD=Path(__file__).resolve().parent
+BASE=BUILD.parents[1]
+OUT=BASE
 W,H=1992,630
 BLACK='#343B37'
 RED='#B8666C'

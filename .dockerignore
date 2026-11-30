@@ -11,5 +11,10 @@ tsconfig.tsbuildinfo
 .env
 .env.*
 release
+deploy
+docs
+tests
 easyFetch-deploy
 *.tar
+__pycache__
+*.pyc

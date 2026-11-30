@@ -21,7 +21,7 @@ services:
 
   sync:
     image: smartenance-api-filter:latest
-    command: ["node", "scripts/sync-scheduler.mjs"]
+    command: ["node", "backend/db/sync-scheduler.mjs"]
     environment:
       NODE_ENV: production
       DATABASE_URL: postgres://smartenance:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/smartenance

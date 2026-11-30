@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import pg from 'pg';
-import { PostgresIncidentStore } from '../lib/festo/database.ts';
-import { IncidentService, listSmartenanceAccounts } from '../lib/hermes/incident-service.ts';
+import { PostgresIncidentStore } from '../src/lib/festo/database.ts';
+import { IncidentService, listSmartenanceAccounts } from '../src/lib/hermes/incident-service.ts';
 
 const connectionString = process.env.DATABASE_URL;
 // Only synthetic, randomly scoped records are created/removed. Real cached

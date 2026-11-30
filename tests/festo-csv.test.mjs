@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { allCustomFields, repairCustomFields } from '../lib/festo/custom-fields.ts';
-import { customFieldColumns, toCsv } from '../lib/festo/shared.ts';
+import { allCustomFields, repairCustomFields } from '../src/lib/festo/custom-fields.ts';
+import { customFieldColumns, toCsv } from '../src/lib/festo/shared.ts';
 
 const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 

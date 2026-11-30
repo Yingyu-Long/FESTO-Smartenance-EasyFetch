@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { API_BASE, FestoClient, FestoError, collectRepairs } from '../lib/festo/client.ts';
-import { BulkExportUnsupported, bulkDownloadUrl, bulkRecords, normalizeBulkIncidents, parseBulkDocument } from '../lib/festo/bulk-export.ts';
-import { filterExistingResult, toCsv } from '../lib/festo/shared.ts';
-import { createExportStream } from '../lib/festo/export-stream.ts';
+import { API_BASE, FestoClient, FestoError, collectRepairs } from '../src/lib/festo/client.ts';
+import { BulkExportUnsupported, bulkDownloadUrl, bulkRecords, normalizeBulkIncidents, parseBulkDocument } from '../src/lib/festo/bulk-export.ts';
+import { filterExistingResult, toCsv } from '../src/lib/festo/shared.ts';
+import { createExportStream } from '../src/lib/festo/export-stream.ts';
 
 const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 const machine = { id: id(1), name: '测试设备', number: 'M-01' };
@@ -254,7 +254,7 @@ await test('an immediate machine-list HTTP 500 identifies the stage before any b
 });
 
 await test('HTTP error stages distinguish API operations without exposing request URLs', async () => {
-  const { translate } = await import('../lib/festo/i18n.ts');
+  const { translate } = await import('../src/lib/festo/i18n.ts');
   const cases = [
     [`/machines/${machine.id}/export/incidents`, 'reading bulk export', '读取批量导出'],
     ['/incidents', 'reading incident list', '读取故障列表'],

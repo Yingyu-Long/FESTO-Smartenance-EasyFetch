@@ -287,7 +287,7 @@ async function runViaPythonBridge(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(pythonPath, ["-m", "backend.tool_runner"], {
+    const child = spawn(pythonPath, ["-m", "backend.python.tool_runner"], {
       cwd: process.cwd(),
       env: {
         ...process.env,

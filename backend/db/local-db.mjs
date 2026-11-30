@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import pg from 'pg';
-import { getIncidentStore } from '../lib/festo/database.ts';
+import { getIncidentStore } from '../../src/lib/festo/database.ts';
 
 const action = process.argv[2] ?? 'start';
 if (!['start', 'stop', 'status'].includes(action)) throw new Error('Use start, stop or status.');

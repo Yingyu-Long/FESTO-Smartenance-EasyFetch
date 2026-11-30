@@ -361,7 +361,7 @@ export async function saveHermesConfig(
 }
 
 export function detectPythonBridge(cwd: string = process.cwd()): PythonBridgeStatus {
-  const bridgeFile = resolve(cwd, "backend/tool_runner.py");
+  const bridgeFile = resolve(cwd, "backend/python/tool_runner.py");
   const bridgeExists = existsSync(bridgeFile);
   const venvCandidates = [
     process.env.HERMES_PYTHON_PATH,
@@ -376,7 +376,7 @@ export function detectPythonBridge(cwd: string = process.cwd()): PythonBridgeSta
   }
   return {
     bridgeExists,
-    pythonPath: bridgeExists ? "Native Node.js PG · backend/tool_runner.py" : "Native Node.js PG",
+    pythonPath: bridgeExists ? "Native Node.js PG · backend/python/tool_runner.py" : "Native Node.js PG",
     usingVenv: false,
   };
 }

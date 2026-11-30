@@ -7,10 +7,10 @@ import {
   previousScheduledRun,
   runScheduledSyncWithRetries,
   shouldRunCatchUp,
-} from '../lib/festo/auto-sync.ts';
-import { FestoClient, FestoError } from '../lib/festo/client.ts';
-import { syncDatabase } from '../lib/festo/cached-repairs.ts';
-import { incidentRowHash } from '../lib/festo/database.ts';
+} from '../src/lib/festo/auto-sync.ts';
+import { FestoClient, FestoError } from '../src/lib/festo/client.ts';
+import { syncDatabase } from '../src/lib/festo/cached-repairs.ts';
+import { incidentRowHash } from '../src/lib/festo/database.ts';
 
 const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 const jwt = (claims) => `header.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;

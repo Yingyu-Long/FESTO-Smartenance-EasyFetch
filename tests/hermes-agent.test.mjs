@@ -5,20 +5,20 @@ import {
   readHermesConfig,
   saveHermesConfig,
   toClientConfig,
-} from "../lib/hermes/config.ts";
+} from "../src/lib/hermes/config.ts";
 import {
   AmbiguousMachineError,
   IncidentService,
   MachineNotFoundError,
   parseIsoDate,
-} from "../lib/hermes/incident-service.ts";
+} from "../src/lib/hermes/incident-service.ts";
 import {
   buildAnthropicThinkingParams,
   buildOpenAiThinkingParams,
   runHermesAgentChat,
   testModelConnection,
-} from "../lib/hermes/llm.ts";
-import { executeHermesTool, HERMES_TOOLS } from "../lib/hermes/tools.ts";
+} from "../src/lib/hermes/llm.ts";
+import { executeHermesTool, HERMES_TOOLS } from "../src/lib/hermes/tools.ts";
 
 function createMockSnapshotStore(seed = {}) {
   const machines = seed.machines ?? [];

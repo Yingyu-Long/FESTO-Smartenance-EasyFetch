@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FestoClient, FestoError } from '../lib/festo/client.ts';
-import { collectCachedRepairs, syncDatabase, validateSnapshot } from '../lib/festo/cached-repairs.ts';
-import { accountKeyForVerifiedToken } from '../lib/festo/database.ts';
-import { createOperationStream } from '../lib/festo/export-stream.ts';
-import { readOperationResult } from '../lib/festo/stream-client.ts';
+import { FestoClient, FestoError } from '../src/lib/festo/client.ts';
+import { collectCachedRepairs, syncDatabase, validateSnapshot } from '../src/lib/festo/cached-repairs.ts';
+import { accountKeyForVerifiedToken } from '../src/lib/festo/database.ts';
+import { createOperationStream } from '../src/lib/festo/export-stream.ts';
+import { readOperationResult } from '../src/lib/festo/stream-client.ts';
 
 const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 const machine = { id: id(1), name: '设备一', number: 'M1' };

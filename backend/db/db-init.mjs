@@ -1,4 +1,4 @@
-import { getIncidentStore } from '../lib/festo/database.ts';
+import { getIncidentStore } from '../../src/lib/festo/database.ts';
 const store = getIncidentStore();
 try {
   await store.initialize();

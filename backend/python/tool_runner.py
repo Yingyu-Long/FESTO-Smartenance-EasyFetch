@@ -11,14 +11,19 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from backend.database.db import account_key, open_pool
-from backend.services.incident_service import IncidentService
+if __package__:
+    from .database.db import account_key, open_pool
+    from .services.incident_service import IncidentService
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from database.db import account_key, open_pool
+    from services.incident_service import IncidentService
 
 env_file = os.getenv("SMARTENANCE_ENV_FILE")
 if env_file:
     load_dotenv(env_file)
 else:
-    project_dir = Path(__file__).resolve().parents[1]
+    project_dir = Path(__file__).resolve().parents[2]
     default_env_file = project_dir / ".env"
     if not default_env_file.is_file():
         default_env_file = project_dir / ".env.example"

@@ -43,13 +43,13 @@ npm run db:stop
 
 ## 服务端自动同步与 Docker 部署
 
-服务端通过独立常驻调度进程 `scripts/sync-scheduler.mjs`（Docker Compose 中的 `sync` 服务）实现无人值守同步：
+服务端通过独立常驻调度进程 `backend/db/sync-scheduler.mjs`（Docker Compose 中的 `sync` 服务）实现无人值守同步：
 
 - **默认计划**：北京时间每月 `25` 日 `02:00`（`SYNC_DAYS_OF_MONTH=25`、`SYNC_TIME_UTC8=02:00`；如需每月多次也可设为逗号分隔日期如 `10,25`）。
 - **首次部署与漏跑补偿**：启用 `SYNC_CATCH_UP=true`（默认）时，若尚未执行过自动同步或因停机错过最近一次计划时间点，容器启动后会自动补跑一次。
 - **自动登录与长耗时续签**：在 `.env` 配置 `FESTO_SYNC_USERNAME` 与 `FESTO_SYNC_PASSWORD`（`FESTO_SYNC_POLICY=auto` 自动兼容两种官方 ROPC 策略）。同步耗时较长时会在令牌到期前或遇到 `401` 时自动续签。
 - **防重与重试**：通过 PostgreSQL 会话级咨询锁（`pg_try_advisory_lock`）防止并发重复执行；遇到临时网络或上游故障自动按 `SYNC_MAX_RETRIES` 与 `SYNC_RETRY_DELAY_SECONDS` 重试。
-- **手动触发单次服务端同步**：`npm run db:sync`（或容器内 `docker compose exec sync node scripts/sync-db.mjs`）。
+- **手动触发单次服务端同步**：`npm run db:sync`（或容器内 `docker compose exec sync node backend/db/sync-db.mjs`）。
 
 同步按设备提交。取消或失败时，已经同步成功的设备会保留新数据；未完成设备保留旧快照，下次同步重新读取。API 429 重试与原限流保护仍有效。批量接口不可用时回退标准分页和详情；不对全量缓存应用时间或状态过滤。读取故障详情失败时不能写入不完整快照。
 

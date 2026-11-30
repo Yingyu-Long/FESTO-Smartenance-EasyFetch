@@ -84,7 +84,7 @@ export class PostgresIncidentStore implements IncidentStore {
   }
   async initialize() {
     this.ready ??= (async () => {
-      const sql = await readFile(resolve(process.cwd(), 'db/schema.sql'), 'utf8');
+      const sql = await readFile(resolve(process.cwd(), 'backend/db/schema.sql'), 'utf8');
       const client = await this.pool.connect();
       try {
         await client.query('BEGIN');
