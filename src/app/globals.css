@@ -669,8 +669,19 @@ footer a {
   gap: 8px;
   flex-wrap: wrap;
 }
-.sync-window-select {
-  min-width: 170px;
+.last-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid #dce5ec;
+  background: #f7fafc;
+  color: #465b6e;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .sync-button { margin-left: 0; }
 @media (max-width: 600px) {

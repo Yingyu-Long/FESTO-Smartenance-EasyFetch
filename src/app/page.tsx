@@ -6,6 +6,7 @@ import {
   Bot,
   Cable,
   CalendarDays,
+  Clock,
   Factory,
   Database,
   RefreshCw,
@@ -99,7 +100,6 @@ export default function Home() {
   const [connecting, setConnecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [skipFreshHours, setSkipFreshHours] = useState<"0" | "1" | "24">("0");
   const [lastSync, setLastSync] = useState<SyncResult | null>(null);
   const [autoSync, setAutoSync] = useState<AutoSyncStatus | null>(null);
   async function loadAutoSyncStatus() {
@@ -319,15 +319,10 @@ export default function Home() {
     const abort = new AbortController();
     abortRef.current = abort;
     try {
-      const skipMinutes = syncMode === "full" ? Number(skipFreshHours) * 60 : 0;
-      const payload =
-        skipMinutes > 0
-          ? { mode: syncMode, skipSyncedWithinMinutes: skipMinutes }
-          : { mode: syncMode };
       const response = await fetch("/api/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ mode: syncMode }),
         cache: "no-store",
         signal: abort.signal,
       });
@@ -665,30 +660,25 @@ export default function Home() {
             <Database size={19} />
             <h2 id="database-title">{t("PostgreSQL database")}</h2>
             <div className="sync-actions">
-              <Select
-                value={skipFreshHours}
-                onValueChange={(v) => {
-                  if (v === "0" || v === "1" || v === "24") setSkipFreshHours(v);
-                }}
-                disabled={!token || busy || connecting}
-              >
-                <SelectTrigger className="sync-window-select" aria-label={t("Sync scope")}>
-                  <SelectValue>
-                    {t(
-                      skipFreshHours === "1"
-                        ? "Skip synced within 1h"
-                        : skipFreshHours === "24"
-                          ? "Skip synced within 24h"
-                          : "Refresh all machines",
-                    )}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="0">{t("Refresh all machines")}</SelectItem>
-                  <SelectItem value="1">{t("Skip synced within 1h")}</SelectItem>
-                  <SelectItem value="24">{t("Skip synced within 24h")}</SelectItem>
-                </SelectContent>
-              </Select>
+              {(() => {
+                const latestSyncAt =
+                  lastSync?.syncedAt ??
+                  autoSync?.lastSyncRun?.finishedAt ??
+                  autoSync?.lastSyncRun?.lastSyncedAt ??
+                  autoSync?.lastSyncRun?.updatedAt ??
+                  autoSync?.machineSummary?.newestSyncedAt ??
+                  null;
+                return (
+                  <span className="last-sync-badge" title={t("Last sync time (UTC+8)")}>
+                    <Clock size={14} />
+                    <span>
+                      {latestSyncAt
+                        ? `${t("Last sync")}: ${formatTime(latestSyncAt)}`
+                        : `${t("Last sync")}: ${t("Not synced yet")}`}
+                    </span>
+                  </span>
+                );
+              })()}
               {autoSync?.resumableRun && (
                 <Button
                   className="sync-button"
