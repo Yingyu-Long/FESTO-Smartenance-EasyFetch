@@ -3,10 +3,27 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import pg from "pg";
 import { FestoError } from "./client.ts";
-import type { Incident, Machine, SyncDiffStats, SyncRunSummary } from "./types.ts";
+import type { Incident, Machine, MachineSyncSummary, SyncDiffStats, SyncRunSummary } from "./types.ts";
 
 export interface IncidentSnapshot { incidents: Incident[]; syncedAt: string }
 export interface ReplaceResult extends SyncDiffStats { applied: boolean }
+export interface MachineSyncMeta { syncedAt: string; incidentCount: number }
+export interface SyncRunProgressUpdate {
+  accountKey?: string | null;
+  machinesTotal?: number;
+  machinesSynced?: number;
+  machinesSkipped?: number;
+  incidentsTotal?: number;
+  diff?: SyncDiffStats;
+  lastMachineId?: string | null;
+  lastMachineName?: string | null;
+  lastSyncedAt?: string | null;
+  checkpointSince?: string | null;
+}
+export interface SyncRunOutcome extends SyncRunProgressUpdate {
+  status: "succeeded" | "failed";
+  errorMessage?: string | null;
+}
 export interface IncidentStore {
   read(account: string, machineId: string): Promise<IncidentSnapshot | null>;
   revision(): Promise<string>;
@@ -17,6 +34,17 @@ export interface IncidentStore {
     revision: string,
     signal?: AbortSignal,
   ): Promise<ReplaceResult | void>;
+  machineSyncMeta?(account: string): Promise<Map<string, MachineSyncMeta>>;
+  startSyncRun?(
+    triggerSource: "scheduled" | "manual",
+    accountKey?: string | null,
+    checkpointSince?: string | null,
+  ): Promise<string>;
+  updateSyncRunProgress?(id: string, progress: SyncRunProgressUpdate): Promise<void>;
+  finishSyncRun?(id: string, outcome: SyncRunOutcome): Promise<void>;
+  latestSyncRun?(accountKey?: string | null): Promise<SyncRunSummary | null>;
+  latestIncompleteRun?(accountKey: string, excludeRunId?: string | null): Promise<SyncRunSummary | null>;
+  machineSyncSummary?(accountKey?: string | null): Promise<MachineSyncSummary>;
 }
 
 function canonicalJson(value: unknown): string {
@@ -53,13 +81,21 @@ function databaseError() {
   return new FestoError("PostgreSQL is unavailable. Check DATABASE_URL and the database service, then try again.", 503);
 }
 
+function toIsoTimestamp(value: unknown): string | null {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string" && value.trim()) return value;
+  return null;
+}
+
 function toSyncRunSummary(row: Record<string, unknown>): SyncRunSummary {
+  const startedAt = toIsoTimestamp(row.started_at) ?? new Date(0).toISOString();
   return {
     id: String(row.id),
     triggerSource: row.trigger_source as "scheduled" | "manual",
     status: row.status as "running" | "succeeded" | "failed",
     machinesTotal: Number(row.machines_total ?? 0),
     machinesSynced: Number(row.machines_synced ?? 0),
+    machinesSkipped: Number(row.machines_skipped ?? 0),
     incidentsTotal: Number(row.incidents_total ?? 0),
     diff: {
       inserted: Number(row.incidents_inserted ?? 0),
@@ -67,8 +103,13 @@ function toSyncRunSummary(row: Record<string, unknown>): SyncRunSummary {
       unchanged: Number(row.incidents_unchanged ?? 0),
       deleted: Number(row.incidents_deleted ?? 0),
     },
-    startedAt: (row.started_at as Date).toISOString(),
-    finishedAt: row.finished_at ? (row.finished_at as Date).toISOString() : null,
+    lastMachineId: typeof row.last_machine_id === "string" ? row.last_machine_id : null,
+    lastMachineName: typeof row.last_machine_name === "string" ? row.last_machine_name : null,
+    lastSyncedAt: toIsoTimestamp(row.last_synced_at),
+    checkpointSince: toIsoTimestamp(row.checkpoint_since),
+    startedAt,
+    updatedAt: toIsoTimestamp(row.updated_at) ?? startedAt,
+    finishedAt: toIsoTimestamp(row.finished_at),
     errorMessage: typeof row.error_message === "string" ? row.error_message : null,
   };
 }
@@ -253,32 +294,116 @@ export class PostgresIncidentStore implements IncidentStore {
       client.release();
     }
   }
+  async machineSyncMeta(account: string): Promise<Map<string, MachineSyncMeta>> {
+    await this.initialize();
+    try {
+      // Only complete committed snapshots can be treated as synced checkpoints.
+      const result = await this.pool.query<{
+        machine_id: string;
+        synced_at: Date;
+        incident_count: number;
+      }>(
+        `SELECT m.machine_id, m.synced_at, m.incident_count
+         FROM smartenance_machines m
+         LEFT JOIN smartenance_incidents i
+           USING (account_key, machine_id)
+         WHERE m.account_key = $1
+         GROUP BY m.account_key, m.machine_id, m.synced_at, m.incident_count
+         HAVING COUNT(i.incident_id) = m.incident_count`,
+        [account],
+      );
+      return new Map(
+        result.rows.map((row) => [
+          row.machine_id,
+          { syncedAt: row.synced_at.toISOString(), incidentCount: Number(row.incident_count ?? 0) },
+        ]),
+      );
+    } catch { throw databaseError(); }
+  }
+  async machineSyncSummary(accountKey: string | null = null): Promise<MachineSyncSummary> {
+    await this.initialize();
+    try {
+      const result = await this.pool.query<{
+        synced_machines: number;
+        oldest_synced_at: Date | null;
+        newest_synced_at: Date | null;
+      }>(
+        `SELECT COUNT(*)::int AS synced_machines,
+                MIN(synced_at) AS oldest_synced_at,
+                MAX(synced_at) AS newest_synced_at
+         FROM smartenance_machines
+         WHERE ($1::text IS NULL OR account_key = $1)`,
+        [accountKey],
+      );
+      const row = result.rows[0];
+      return {
+        syncedMachines: Number(row?.synced_machines ?? 0),
+        oldestSyncedAt: toIsoTimestamp(row?.oldest_synced_at),
+        newestSyncedAt: toIsoTimestamp(row?.newest_synced_at),
+      };
+    } catch { throw databaseError(); }
+  }
   async startSyncRun(
     triggerSource: "scheduled" | "manual",
     accountKey: string | null = null,
+    checkpointSince: string | null = null,
   ): Promise<string> {
     await this.initialize();
     try {
       const result = await this.pool.query<{ id: string }>(
-        `INSERT INTO smartenance_sync_runs (trigger_source, account_key, status)
-         VALUES ($1, $2, 'running')
+        `INSERT INTO smartenance_sync_runs (trigger_source, account_key, status, checkpoint_since)
+         VALUES ($1, $2, 'running', $3::timestamptz)
          RETURNING id`,
-        [triggerSource, accountKey],
+        [triggerSource, accountKey, checkpointSince],
       );
       return String(result.rows[0].id);
     } catch { throw databaseError(); }
   }
+  async updateSyncRunProgress(
+    id: string,
+    progress: SyncRunProgressUpdate,
+  ): Promise<void> {
+    await this.initialize();
+    try {
+      await this.pool.query(
+        `UPDATE smartenance_sync_runs
+         SET account_key = COALESCE($2, account_key),
+             machines_total = COALESCE($3, machines_total),
+             machines_synced = COALESCE($4, machines_synced),
+             machines_skipped = COALESCE($5, machines_skipped),
+             incidents_total = COALESCE($6, incidents_total),
+             incidents_inserted = COALESCE($7, incidents_inserted),
+             incidents_updated = COALESCE($8, incidents_updated),
+             incidents_unchanged = COALESCE($9, incidents_unchanged),
+             incidents_deleted = COALESCE($10, incidents_deleted),
+             last_machine_id = COALESCE($11::uuid, last_machine_id),
+             last_machine_name = COALESCE($12, last_machine_name),
+             last_synced_at = COALESCE($13::timestamptz, last_synced_at),
+             checkpoint_since = COALESCE($14::timestamptz, checkpoint_since),
+             updated_at = clock_timestamp()
+         WHERE id = $1`,
+        [
+          id,
+          progress.accountKey ?? null,
+          progress.machinesTotal ?? null,
+          progress.machinesSynced ?? null,
+          progress.machinesSkipped ?? null,
+          progress.incidentsTotal ?? null,
+          progress.diff?.inserted ?? null,
+          progress.diff?.updated ?? null,
+          progress.diff?.unchanged ?? null,
+          progress.diff?.deleted ?? null,
+          progress.lastMachineId ?? null,
+          progress.lastMachineName ?? null,
+          progress.lastSyncedAt ?? null,
+          progress.checkpointSince ?? null,
+        ],
+      );
+    } catch { throw databaseError(); }
+  }
   async finishSyncRun(
     id: string,
-    outcome: {
-      status: "succeeded" | "failed";
-      accountKey?: string | null;
-      machinesTotal?: number;
-      machinesSynced?: number;
-      incidentsTotal?: number;
-      diff?: SyncDiffStats;
-      errorMessage?: string | null;
-    },
+    outcome: SyncRunOutcome,
   ): Promise<void> {
     await this.initialize();
     try {
@@ -286,30 +411,79 @@ export class PostgresIncidentStore implements IncidentStore {
         `UPDATE smartenance_sync_runs
          SET status = $2,
              account_key = COALESCE($3, account_key),
-             machines_total = $4,
-             machines_synced = $5,
-             incidents_total = $6,
-             incidents_inserted = $7,
-             incidents_updated = $8,
-             incidents_unchanged = $9,
-             incidents_deleted = $10,
+             machines_total = COALESCE($4, machines_total),
+             machines_synced = COALESCE($5, machines_synced),
+             machines_skipped = COALESCE($6, machines_skipped),
+             incidents_total = COALESCE($7, incidents_total),
+             incidents_inserted = COALESCE($8, incidents_inserted),
+             incidents_updated = COALESCE($9, incidents_updated),
+             incidents_unchanged = COALESCE($10, incidents_unchanged),
+             incidents_deleted = COALESCE($11, incidents_deleted),
+             last_machine_id = COALESCE($12::uuid, last_machine_id),
+             last_machine_name = COALESCE($13, last_machine_name),
+             last_synced_at = COALESCE($14::timestamptz, last_synced_at),
+             checkpoint_since = COALESCE($15::timestamptz, checkpoint_since),
+             updated_at = clock_timestamp(),
              finished_at = clock_timestamp(),
-             error_message = $11
+             error_message = $16
          WHERE id = $1`,
         [
           id,
           outcome.status,
           outcome.accountKey ?? null,
-          outcome.machinesTotal ?? 0,
-          outcome.machinesSynced ?? 0,
-          outcome.incidentsTotal ?? 0,
-          outcome.diff?.inserted ?? 0,
-          outcome.diff?.updated ?? 0,
-          outcome.diff?.unchanged ?? 0,
-          outcome.diff?.deleted ?? 0,
+          outcome.machinesTotal ?? null,
+          outcome.machinesSynced ?? null,
+          outcome.machinesSkipped ?? null,
+          outcome.incidentsTotal ?? null,
+          outcome.diff?.inserted ?? null,
+          outcome.diff?.updated ?? null,
+          outcome.diff?.unchanged ?? null,
+          outcome.diff?.deleted ?? null,
+          outcome.lastMachineId ?? null,
+          outcome.lastMachineName ?? null,
+          outcome.lastSyncedAt ?? null,
+          outcome.checkpointSince ?? null,
           outcome.errorMessage ?? null,
         ],
       );
+    } catch { throw databaseError(); }
+  }
+  async latestSyncRun(accountKey: string | null = null): Promise<SyncRunSummary | null> {
+    await this.initialize();
+    try {
+      const result = await this.pool.query(
+        `SELECT *
+         FROM smartenance_sync_runs
+         WHERE ($1::text IS NULL OR account_key = $1)
+         ORDER BY started_at DESC, id DESC
+         LIMIT 1`,
+        [accountKey],
+      );
+      return result.rows[0] ? toSyncRunSummary(result.rows[0]) : null;
+    } catch { throw databaseError(); }
+  }
+  async latestIncompleteRun(
+    accountKey: string,
+    excludeRunId: string | null = null,
+  ): Promise<SyncRunSummary | null> {
+    await this.initialize();
+    try {
+      const result = await this.pool.query(
+        `SELECT *
+         FROM smartenance_sync_runs
+         WHERE account_key = $1
+           AND ($2::bigint IS NULL OR id <> $2)
+         ORDER BY started_at DESC, id DESC
+         LIMIT 1`,
+        [accountKey, excludeRunId],
+      );
+      const row = result.rows[0];
+      if (!row || row.status === "succeeded") return null;
+      const summary = toSyncRunSummary(row);
+      const completed = summary.machinesSynced + summary.machinesSkipped;
+      if (completed <= 0 && !summary.checkpointSince) return null;
+      if (summary.machinesTotal > 0 && completed >= summary.machinesTotal) return null;
+      return summary;
     } catch { throw databaseError(); }
   }
   async latestScheduledRun(): Promise<SyncRunSummary | null> {
@@ -379,7 +553,9 @@ export function getIncidentStore(): PostgresIncidentStore {
     existing &&
     existing instanceof PostgresIncidentStore &&
     typeof existing.query === "function" &&
-    typeof existing.withReadOnlySnapshot === "function"
+    typeof existing.withReadOnlySnapshot === "function" &&
+    typeof existing.machineSyncMeta === "function" &&
+    typeof existing.updateSyncRunProgress === "function"
   ) {
     return existing;
   }

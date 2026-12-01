@@ -99,6 +99,7 @@ export default function Home() {
   const [connecting, setConnecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [skipFreshHours, setSkipFreshHours] = useState<"0" | "1" | "24">("0");
   const [lastSync, setLastSync] = useState<SyncResult | null>(null);
   const [autoSync, setAutoSync] = useState<AutoSyncStatus | null>(null);
   async function loadAutoSyncStatus() {
@@ -305,7 +306,7 @@ export default function Home() {
       setProgress("");
     }
   }
-  async function syncAll() {
+  async function syncAll(syncMode: "full" | "resume" = "full") {
     if (lock.current) return;
     const current = latest.current;
     if (!current.token) return;
@@ -318,9 +319,17 @@ export default function Home() {
     const abort = new AbortController();
     abortRef.current = abort;
     try {
+      const skipMinutes = syncMode === "full" ? Number(skipFreshHours) * 60 : 0;
+      const payload =
+        skipMinutes > 0
+          ? { mode: syncMode, skipSyncedWithinMinutes: skipMinutes }
+          : { mode: syncMode };
       const response = await fetch("/api/sync", {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
-        body: "{}", cache: "no-store", signal: abort.signal,
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${current.token}` },
+        body: JSON.stringify(payload),
+        cache: "no-store",
+        signal: abort.signal,
       });
       const completed = await readOperationResult<SyncResult>(response, setProgress, () => setToken(""));
       abort.signal.throwIfAborted();
@@ -328,12 +337,20 @@ export default function Home() {
       setMachines(completed.machines);
       setSelected((ids) => ids.filter((id) => completed.machines.some((m) => m.id === id)));
       const d = completed.diff;
-      setNotice(
-        d
-          ? `Sync complete: ${completed.syncedMachines} machines · ${completed.incidents} incidents (+${d.inserted} new · ~${d.updated} updated · =${d.unchanged} unchanged · -${d.deleted} removed).`
-          : `Sync complete: ${completed.syncedMachines} machines · ${completed.incidents} incidents.`,
-      );
-      void loadAutoSyncStatus();
+      const skipped = completed.skippedMachines ?? 0;
+      if (skipped > 0) {
+        setNotice(
+          d
+            ? `Sync complete: ${completed.syncedMachines} machines (${skipped} skipped) · ${completed.incidents} incidents (+${d.inserted} new · ~${d.updated} updated · =${d.unchanged} unchanged · -${d.deleted} removed).`
+            : `Sync complete: ${completed.syncedMachines} machines (${skipped} skipped) · ${completed.incidents} incidents.`,
+        );
+      } else {
+        setNotice(
+          d
+            ? `Sync complete: ${completed.syncedMachines} machines · ${completed.incidents} incidents (+${d.inserted} new · ~${d.updated} updated · =${d.unchanged} unchanged · -${d.deleted} removed).`
+            : `Sync complete: ${completed.syncedMachines} machines · ${completed.incidents} incidents.`,
+        );
+      }
     } catch (error) {
       setError(abort.signal.aborted ? "Sync cancelled. Completed machines were saved; unfinished machines keep their previous data."
         : `${error instanceof Error ? error.message : "Query failed."}`);
@@ -344,6 +361,7 @@ export default function Home() {
       lock.current = false;
       abortRef.current = null;
       setProgress("");
+      void loadAutoSyncStatus();
     }
   }
   function download() {
@@ -646,10 +664,51 @@ export default function Home() {
           <div className="section-label">
             <Database size={19} />
             <h2 id="database-title">{t("PostgreSQL database")}</h2>
-            <Button className="sync-button" variant="outline" disabled={!token || busy || connecting} onClick={() => void syncAll()}>
-              {syncing ? <LoaderCircle className="spin" /> : <RefreshCw />}
-              {t(syncing ? "Syncing…" : "Sync all machines")}
-            </Button>
+            <div className="sync-actions">
+              <Select
+                value={skipFreshHours}
+                onValueChange={(v) => {
+                  if (v === "0" || v === "1" || v === "24") setSkipFreshHours(v);
+                }}
+                disabled={!token || busy || connecting}
+              >
+                <SelectTrigger className="sync-window-select" aria-label={t("Sync scope")}>
+                  <SelectValue>
+                    {t(
+                      skipFreshHours === "1"
+                        ? "Skip synced within 1h"
+                        : skipFreshHours === "24"
+                          ? "Skip synced within 24h"
+                          : "Refresh all machines",
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">{t("Refresh all machines")}</SelectItem>
+                  <SelectItem value="1">{t("Skip synced within 1h")}</SelectItem>
+                  <SelectItem value="24">{t("Skip synced within 24h")}</SelectItem>
+                </SelectContent>
+              </Select>
+              {autoSync?.resumableRun && (
+                <Button
+                  className="sync-button"
+                  disabled={!token || busy || connecting}
+                  onClick={() => void syncAll("resume")}
+                >
+                  {syncing ? <LoaderCircle className="spin" /> : <RefreshCw />}
+                  {t(syncing ? "Syncing…" : `Resume sync (${autoSync.resumableRun.remainingMachines} left)`)}
+                </Button>
+              )}
+              <Button
+                className="sync-button"
+                variant="outline"
+                disabled={!token || busy || connecting}
+                onClick={() => void syncAll("full")}
+              >
+                {syncing ? <LoaderCircle className="spin" /> : <RefreshCw />}
+                {t(syncing ? "Syncing…" : autoSync?.resumableRun ? "Full re-sync" : "Sync all machines")}
+              </Button>
+            </div>
           </div>
           {autoSync?.autoSyncEnabled && (
             <p className="muted">
@@ -659,7 +718,59 @@ export default function Home() {
               )}
             </p>
           )}
-          {autoSync?.lastScheduledRun && (
+          {autoSync?.lastSyncRun && (() => {
+            const run = autoSync.lastSyncRun;
+            const completedCount = run.machinesSynced + run.machinesSkipped;
+            const endTime = run.finishedAt ?? run.lastSyncedAt ?? run.updatedAt ?? run.startedAt;
+            return (
+              <p className="muted">
+                {t("Last database update (UTC+8)")}: {formatTime(endTime)} ·{" "}
+                {t(run.triggerSource === "scheduled" ? "Scheduled sync" : "Manual sync")} ·{" "}
+                <span
+                  className={`result-tag ${
+                    run.status === "succeeded"
+                      ? "success"
+                      : run.status === "failed"
+                        ? "failure"
+                        : "unknown"
+                  }`}
+                >
+                  {t(
+                    run.status === "succeeded"
+                      ? "Sync succeeded"
+                      : run.status === "failed"
+                        ? "Sync incomplete"
+                        : "Sync running",
+                  )}
+                </span>
+                {run.machinesTotal > 0 && (
+                  <>
+                    {" · "}
+                    {t(
+                      run.machinesSkipped > 0
+                        ? `${completedCount}/${run.machinesTotal} machines (${run.machinesSkipped} skipped)`
+                        : `${completedCount}/${run.machinesTotal} machines`,
+                    )}
+                  </>
+                )}
+                {run.status === "failed" && run.lastMachineName && (
+                  <> · {t("Latest machine")}: {run.lastMachineName}</>
+                )}
+                {(run.status === "succeeded" || run.machinesSynced > 0) && (
+                  <>
+                    {" · "}
+                    {t(
+                      `+${run.diff.inserted} new · ~${run.diff.updated} updated · =${run.diff.unchanged} unchanged · -${run.diff.deleted} removed`,
+                    )}
+                  </>
+                )}
+                {run.status === "failed" && run.errorMessage && (
+                  <> · {t(run.errorMessage)}</>
+                )}
+              </p>
+            );
+          })()}
+          {autoSync?.lastScheduledRun && autoSync.lastScheduledRun.id !== autoSync.lastSyncRun?.id && (
             <p className="muted">
               {t("Last scheduled sync (UTC+8)")}:{" "}
               {formatTime(autoSync.lastScheduledRun.finishedAt ?? autoSync.lastScheduledRun.startedAt)} ·{" "}
@@ -693,7 +804,19 @@ export default function Home() {
               )}
             </p>
           )}
-          {lastSync && (
+          {autoSync?.machineSummary && autoSync.machineSummary.syncedMachines > 0 && (
+            <p className="muted">
+              {t("Database coverage")}: {t(`${autoSync.machineSummary.syncedMachines} machines cached`)}
+              {autoSync.machineSummary.newestSyncedAt && (
+                <> · {t("Newest (UTC+8)")}: {formatTime(autoSync.machineSummary.newestSyncedAt)}</>
+              )}
+              {autoSync.machineSummary.oldestSyncedAt &&
+                autoSync.machineSummary.oldestSyncedAt !== autoSync.machineSummary.newestSyncedAt && (
+                  <> · {t("Oldest (UTC+8)")}: {formatTime(autoSync.machineSummary.oldestSyncedAt)}</>
+                )}
+            </p>
+          )}
+          {lastSync && !autoSync?.lastSyncRun && (
             <p className="muted">
               {t("Last full sync (UTC+8)")}: {formatTime(lastSync.syncedAt)}
               {lastSync.diff && (

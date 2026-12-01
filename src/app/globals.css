@@ -662,9 +662,20 @@ footer a {
   margin-bottom: 20px;
 }
 .database-panel .section-label { flex-wrap: wrap; }
-.sync-button { margin-left: auto; }
+.sync-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sync-window-select {
+  min-width: 170px;
+}
+.sync-button { margin-left: 0; }
 @media (max-width: 600px) {
-  .sync-button { width: 100%; margin-left: 0; }
+  .sync-actions { width: 100%; margin-left: 0; }
+  .sync-actions > * { width: 100%; }
   .database-panel { padding: 18px; }
 }
 

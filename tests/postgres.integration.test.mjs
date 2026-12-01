@@ -132,6 +132,45 @@ await test('real PostgreSQL persistence, isolation, rollback, concurrency and co
         assert.equal(latest.id, runId);
         assert.deepEqual(latest.diff, { inserted: 2, updated: 1, unchanged: 7, deleted: 0 });
         assert.ok(await store.lastSucceededScheduledAt());
+
+        // Checkpoint progress, incomplete run detection, and machineSyncMeta completeness:
+        await store.replace(scopes[0], machine, [row], await store.revision());
+        const meta = await store.machineSyncMeta(scopes[0]);
+        assert.equal(meta.size, 1);
+        assert.equal(meta.get(machine.id)?.incidentCount, 1);
+        const summary = await store.machineSyncSummary(scopes[0]);
+        assert.equal(summary.syncedMachines, 1);
+        assert.ok(summary.newestSyncedAt);
+
+        const partialRunId = await store.startSyncRun('manual', scopes[0]);
+        createdRunIds.push(partialRunId);
+        await store.updateSyncRunProgress(partialRunId, {
+          accountKey: scopes[0],
+          machinesTotal: 3,
+          machinesSynced: 1,
+          machinesSkipped: 0,
+          incidentsTotal: 1,
+          diff: { inserted: 1, updated: 0, unchanged: 0, deleted: 0 },
+          lastMachineId: machine.id,
+          lastMachineName: machine.name,
+          lastSyncedAt: meta.get(machine.id).syncedAt,
+        });
+        await store.finishSyncRun(partialRunId, {
+          status: 'failed',
+          errorMessage: 'simulated interruption',
+        });
+        const incomplete = await store.latestIncompleteRun(scopes[0]);
+        assert.ok(incomplete);
+        assert.equal(incomplete.id, partialRunId);
+        assert.equal(incomplete.machinesTotal, 3);
+        assert.equal(incomplete.machinesSynced, 1);
+        assert.equal(incomplete.lastMachineId, machine.id);
+        assert.equal(incomplete.lastMachineName, machine.name);
+        assert.ok(incomplete.finishedAt);
+
+        const latestAny = await store.latestSyncRun(scopes[0]);
+        assert.equal(latestAny?.id, partialRunId);
+        assert.equal(latestAny?.triggerSource, 'manual');
       } finally {
         await secondStore.close();
       }

@@ -37,18 +37,41 @@ CREATE TABLE IF NOT EXISTS smartenance_sync_runs (
   status text NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
   machines_total integer NOT NULL DEFAULT 0,
   machines_synced integer NOT NULL DEFAULT 0,
+  machines_skipped integer NOT NULL DEFAULT 0,
   incidents_total integer NOT NULL DEFAULT 0,
   incidents_inserted integer NOT NULL DEFAULT 0,
   incidents_updated integer NOT NULL DEFAULT 0,
   incidents_unchanged integer NOT NULL DEFAULT 0,
   incidents_deleted integer NOT NULL DEFAULT 0,
+  last_machine_id uuid,
+  last_machine_name text,
+  last_synced_at timestamptz,
+  checkpoint_since timestamptz,
   started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   finished_at timestamptz,
   error_message text
 );
 
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS machines_skipped integer NOT NULL DEFAULT 0;
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS last_machine_id uuid;
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS last_machine_name text;
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS last_synced_at timestamptz;
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS checkpoint_since timestamptz;
+ALTER TABLE smartenance_sync_runs
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT clock_timestamp();
+
 CREATE INDEX IF NOT EXISTS smartenance_sync_runs_source_started_at
   ON smartenance_sync_runs (trigger_source, started_at DESC);
+CREATE INDEX IF NOT EXISTS smartenance_sync_runs_started_at
+  ON smartenance_sync_runs (started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS smartenance_sync_runs_account_started_at
+  ON smartenance_sync_runs (account_key, started_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS hermes_agent_config (
   id integer PRIMARY KEY CHECK (id = 1),

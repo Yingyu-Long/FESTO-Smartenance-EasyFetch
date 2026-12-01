@@ -96,9 +96,15 @@ export interface SyncDiffStats {
 export interface SyncResult {
   machines: Machine[];
   syncedMachines: number;
+  skippedMachines?: number;
+  totalMachines?: number;
   incidents: number;
   syncedAt: string;
   diff?: SyncDiffStats;
+  runId?: string;
+  checkpointSince?: string | null;
+  lastMachineId?: string | null;
+  lastMachineName?: string | null;
 }
 export interface SyncRunSummary {
   id: string;
@@ -106,11 +112,34 @@ export interface SyncRunSummary {
   status: "running" | "succeeded" | "failed";
   machinesTotal: number;
   machinesSynced: number;
+  machinesSkipped: number;
   incidentsTotal: number;
   diff: SyncDiffStats;
+  lastMachineId: string | null;
+  lastMachineName: string | null;
+  lastSyncedAt: string | null;
+  checkpointSince: string | null;
   startedAt: string;
+  updatedAt: string;
   finishedAt: string | null;
   errorMessage: string | null;
+}
+export interface MachineSyncSummary {
+  syncedMachines: number;
+  oldestSyncedAt: string | null;
+  newestSyncedAt: string | null;
+}
+export interface ResumableSyncRun {
+  id: string;
+  triggerSource: "scheduled" | "manual";
+  startedAt: string;
+  finishedAt: string | null;
+  checkpointSince: string;
+  machinesTotal: number;
+  machinesCompleted: number;
+  remainingMachines: number;
+  lastMachineName: string | null;
+  lastSyncedAt: string | null;
 }
 export interface AutoSyncStatus {
   databaseConfigured: boolean;
@@ -122,6 +151,9 @@ export interface AutoSyncStatus {
     nextRunAt: string | null;
   };
   lastScheduledRun: SyncRunSummary | null;
+  lastSyncRun?: SyncRunSummary | null;
+  machineSummary?: MachineSyncSummary | null;
+  resumableRun?: ResumableSyncRun | null;
 }
 export type Progress = {
   type: "progress";

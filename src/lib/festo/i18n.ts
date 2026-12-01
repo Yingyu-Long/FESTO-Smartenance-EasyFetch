@@ -3,16 +3,33 @@ export type Language = "en" | "zh";
 const chinese: Record<string, string> = {
   "PostgreSQL database": "PostgreSQL 数据库",
   "Sync all machines": "同步全部设备",
+  "Full re-sync": "全部重新同步",
   "Syncing…": "正在同步…",
   "Syncing database": "正在同步数据库",
-  "Last full sync (UTC+8)": "本次会话上次完整同步（北京时间）",
+  "Sync scope": "同步范围",
+  "Refresh all machines": "更新全部设备",
+  "Skip synced within 1h": "跳过 1 小时内已更新",
+  "Skip synced within 24h": "跳过 24 小时内已更新",
+  "Last database update (UTC+8)": "上次数据库更新（北京时间）",
+  "Last full sync (UTC+8)": "本次会话同步完成（北京时间）",
   "Next scheduled sync (UTC+8)": "下次自动同步（北京时间）",
   "Last scheduled sync (UTC+8)": "上次自动同步（北京时间）",
+  "Manual sync": "手动同步",
+  "Scheduled sync": "自动同步",
+  "Sync succeeded": "同步成功",
+  "Sync running": "同步进行中",
+  "Sync incomplete": "未全部完成",
+  "Latest machine": "最后完成设备",
+  "Database coverage": "数据库缓存覆盖",
+  "Newest (UTC+8)": "最新更新（北京时间）",
+  "Oldest (UTC+8)": "最早更新（北京时间）",
   "Refreshing Smartenance session…": "正在续签 Smartenance 登录会话…",
   "Refreshed token belongs to a different Smartenance account. Sync stopped.": "续签后的令牌属于另一个 Smartenance 账号，已停止同步。",
   "Scheduled sync succeeded": "自动同步成功",
   "Scheduled sync running": "正在执行自动同步",
   "Scheduled sync failed": "自动同步失败",
+  "The sync mode is invalid.": "同步模式无效。",
+  "skipSyncedWithinMinutes must be an integer between 1 and 43200.": "跳过时间窗口必须是 1 到 43200 分钟之间的整数。",
   "Oldest snapshot (UTC+8)": "最早数据读取时间（北京时间）",
   "Queries use saved data first. Missing machines are fetched from Festo and saved automatically. Sync refreshes all accessible machines, including existing incidents and new repairs.":
     "查询优先读取数据库，未缓存的设备自动从 Festo 获取并保存。同步会更新全部可访问设备，包括已有故障和新增维修任务。",
@@ -228,6 +245,43 @@ export function translate(text: string, language: Language): string {
     [/^Updating database for (.+)…$/, (_, name) => `正在从 Festo 读取并更新 ${name}…`],
     [/^Loading complete machine data: (\d+) incidents read\.$/, (_, n) => `正在读取设备完整数据，已读取 ${n} 条故障。`],
     [/^Synced (\d+) of (\d+) machines · (\d+) incidents\.$/, (_, n, total, incidents) => `已同步 ${n} / ${total} 台设备，共 ${incidents} 条故障。`],
+    [
+      /^Synced (\d+) of (\d+) remaining machines \((\d+) skipped\) · (\d+) incidents\.$/,
+      (_, n, remaining, skipped, incidents) => `已继续同步 ${n} / ${remaining} 台剩余设备（已跳过 ${skipped} 台），共 ${incidents} 条故障。`,
+    ],
+    [
+      /^Skipped (\d+) already-synced machines; syncing (\d+) remaining machines…$/,
+      (_, skipped, remaining) => `已跳过 ${skipped} 台近期已更新设备，正在同步剩余 ${remaining} 台…`,
+    ],
+    [
+      /^All (\d+) machines are already up to date\.$/,
+      (_, n) => `全部 ${n} 台设备均已是最新数据。`,
+    ],
+    [
+      /^Resume sync \((\d+) left\)$/,
+      (_, n) => `继续上次同步（剩余 ${n} 台）`,
+    ],
+    [
+      /^(\d+)\/(\d+) machines$/,
+      (_, done, total) => `${done}/${total} 台设备`,
+    ],
+    [
+      /^(\d+)\/(\d+) machines \((\d+) skipped\)$/,
+      (_, done, total, skipped) => `${done}/${total} 台设备（跳过 ${skipped} 台）`,
+    ],
+    [
+      /^(\d+) machines cached$/,
+      (_, n) => `已缓存 ${n} 台设备`,
+    ],
+    [
+      /^Sync complete: (\d+) machines \((\d+) skipped\) · (\d+) incidents \(\+(\d+) new · ~(\d+) updated · =(\d+) unchanged · -(\d+) removed\)\.$/,
+      (_, n, skipped, incidents, ins, upd, unch, del) =>
+        `同步完成：本次更新 ${n} 台设备（跳过 ${skipped} 台），共 ${incidents} 条故障（新增 ${ins} · 更新 ${upd} · 未变 ${unch} · 移除 ${del}）。`,
+    ],
+    [
+      /^Sync complete: (\d+) machines \((\d+) skipped\) · (\d+) incidents\.$/,
+      (_, n, skipped, incidents) => `同步完成：本次更新 ${n} 台设备（跳过 ${skipped} 台），共 ${incidents} 条故障。`,
+    ],
     [
       /^Sync complete: (\d+) machines · (\d+) incidents \(\+(\d+) new · ~(\d+) updated · =(\d+) unchanged · -(\d+) removed\)\.$/,
       (_, n, incidents, ins, upd, unch, del) =>

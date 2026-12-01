@@ -37,9 +37,15 @@ npm run db:stop
 - `smartenance_machines`：账号隔离键、设备 UUID、设备 JSON、快照版本、故障数量、成功读取时间。只有完整成功的设备读取才会写入此表。
 - `smartenance_incidents`：账号隔离键、设备 UUID、故障 UUID、完整故障 JSON（包含维修任务、自定义字段及其他 API 返回的详情）、`row_hash`（确定性 SHA-256 指纹）与 `updated_at`。
 - `smartenance_snapshot_revision`：读取开始时分配版本，防止较早发起但较晚完成的请求覆盖更新的数据。
-- `smartenance_sync_runs`：记录服务端自动同步运行历史（起止时间、状态、设备数、新增/更新/未变/移除计数与错误信息，不存储任何账号凭证或令牌）。
+- `smartenance_sync_runs`：记录手动与自动同步运行历史（起止时间、末尾更新时间戳 `finished_at`、实时进度 `machines_synced` / `machines_skipped`、断点水位 `checkpoint_since`、最后完成设备与时间 `last_machine_id` / `last_machine_name` / `last_synced_at`、新增/更新/未变/移除计数与错误信息，不存储任何账号凭证或令牌）。
 
 每台设备使用同一个 PostgreSQL 连接中的事务更新，写入任何一条记录失败则整体回滚。事务级锁避免同台设备并发写入相互干扰。入库采用本地 `row_hash` 增量比对：`row_hash` 未变化的记录直接跳过写库，新增与修改的记录通过 `INSERT ... ON CONFLICT DO UPDATE` 增量更新，仅对远端已不存在的故障执行精准 `DELETE`。查询用单条 SQL 读取完整快照，避免读到新旧混合数据；实际记录数与完整性计数不一致时重新从 API 获取。
+
+同步进度与断点续传：
+- 同步开始前读取 `smartenance_machines.synced_at`，默认按**从未同步或最久未更新的设备优先**顺序拉取。
+- 每完成一台设备即更新 `smartenance_machines.synced_at` 与 `smartenance_sync_runs` 实时进度；整批完成或中途中断/取消时均在末尾写入 `finished_at` 时间戳。
+- 若上一次同步中途失败或取消，下一次可按断点水位 `checkpoint_since`（自动继承自上次任务起始时间，支持多次连续中断续传）跳过已完成且快照完整的设备，仅继续拉取剩余设备；也支持按“跳过最近 N 分钟内已更新设备”（`skipSyncedWithinMinutes`）做增量刷新。
+- 定时自动同步在 24 小时内重试或容器重启补偿时会自动启用断点续传，避免重复拉取同一批次已完成设备。
 
 ## 服务端自动同步与 Docker 部署
 

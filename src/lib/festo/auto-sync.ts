@@ -1,12 +1,33 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { AUTH_POLICIES, errorMessage, FestoClient, FestoError, loginAccount, validateToken } from "./client.ts";
 import { syncDatabase } from "./cached-repairs.ts";
-import { accountKeyForVerifiedToken, getIncidentStore, type PostgresIncidentStore } from "./database.ts";
-import type { AutoSyncStatus, SyncResult } from "./types.ts";
+import { accountKeyForVerifiedToken, getIncidentStore, type PostgresIncidentStore, type SyncRunProgressUpdate } from "./database.ts";
+import type { AutoSyncStatus, ResumableSyncRun, SyncResult, SyncRunSummary } from "./types.ts";
 
 const UTC8_OFFSET_MS = 8 * 3600_000;
+const SCHEDULED_RESUME_MAX_AGE_MS = 24 * 3600_000;
 // Node.js timers cap delays at 2^31 - 1 ms; wake periodically to avoid overflow and clock drift.
 export const MAX_TIMER_SLEEP_MS = 6 * 3600_000;
+
+export function toResumableSyncRun(run: SyncRunSummary | null | undefined): ResumableSyncRun | null {
+  if (!run || run.status !== "failed") return null;
+  const machinesCompleted = run.machinesSynced + run.machinesSkipped;
+  if (run.machinesTotal <= 0 || machinesCompleted <= 0 || machinesCompleted >= run.machinesTotal) {
+    return null;
+  }
+  return {
+    id: run.id,
+    triggerSource: run.triggerSource,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    checkpointSince: run.checkpointSince ?? run.startedAt,
+    machinesTotal: run.machinesTotal,
+    machinesCompleted,
+    remainingMachines: run.machinesTotal - machinesCompleted,
+    lastMachineName: run.lastMachineName,
+    lastSyncedAt: run.lastSyncedAt,
+  };
+}
 
 export interface SyncScheduleConfig {
   enabled: boolean;
@@ -166,6 +187,8 @@ export interface RunScheduledSyncOptions {
   signal?: AbortSignal;
   log?: (message: string) => void;
   createClient?: (token: string, signal: AbortSignal) => FestoClient;
+  mode?: "full" | "resume";
+  maxResumeAgeMs?: number;
 }
 
 export async function runScheduledSyncOnce(
@@ -182,6 +205,7 @@ export async function runScheduledSyncOnce(
     .withAutoSyncLock(async () => {
       const runId = await store.startSyncRun("scheduled", null);
       let accountKey: string | null = null;
+      let latestSnapshot: SyncRunProgressUpdate = {};
       try {
         log("Signing in to Smartenance…");
         const auth = await authenticateAutoSync(env, fetcher);
@@ -197,6 +221,14 @@ export async function runScheduledSyncOnce(
             expiresIn: auth.expiresIn,
             refreshToken: auth.refresh ? () => auth.refresh!() : undefined,
             createClient: makeClient,
+            triggerSource: "scheduled",
+            recordRun: false,
+            runId,
+            mode: options.mode ?? "resume",
+            maxResumeAgeMs: options.maxResumeAgeMs ?? SCHEDULED_RESUME_MAX_AGE_MS,
+            onProgressSnapshot: (snapshot) => {
+              latestSnapshot = snapshot;
+            },
           },
         );
 
@@ -205,22 +237,29 @@ export async function runScheduledSyncOnce(
           accountKey,
           machinesTotal: result.machines.length,
           machinesSynced: result.syncedMachines,
+          machinesSkipped: result.skippedMachines ?? 0,
           incidentsTotal: result.incidents,
           diff: result.diff,
+          lastMachineId: result.lastMachineId ?? null,
+          lastMachineName: result.lastMachineName ?? null,
+          lastSyncedAt: result.syncedAt,
+          checkpointSince: result.checkpointSince ?? null,
         });
         const d = result.diff;
+        const skippedNote = result.skippedMachines ? `, skipped=${result.skippedMachines}` : "";
         log(
-          `Sync succeeded: ${result.syncedMachines}/${result.machines.length} machines, ${result.incidents} incidents` +
+          `Sync succeeded: ${result.syncedMachines}/${result.machines.length} machines${skippedNote}, ${result.incidents} incidents` +
             (d ? ` (inserted=${d.inserted}, updated=${d.updated}, unchanged=${d.unchanged}, deleted=${d.deleted})` : "") +
-            ".",
+            ` · finishedAt=${result.syncedAt}.`,
         );
         return result;
       } catch (error) {
         const msg = errorMessage(error);
         await store
           .finishSyncRun(runId, {
+            ...latestSnapshot,
             status: "failed",
-            accountKey,
+            accountKey: accountKey ?? latestSnapshot.accountKey ?? null,
             errorMessage: msg,
           })
           .catch(() => {});
@@ -276,17 +315,28 @@ export async function readAutoSyncStatus(
       autoSyncEnabled: schedule.enabled,
       schedule: { daysOfMonth: schedule.daysOfMonth, timeUtc8: schedule.timeUtc8, nextRunAt },
       lastScheduledRun: null,
+      lastSyncRun: null,
+      machineSummary: null,
+      resumableRun: null,
     };
   }
   try {
     const store = storeOverride ?? getIncidentStore();
-    const lastScheduledRun = await store.latestScheduledRun();
+    const [lastScheduledRun, lastSyncRunRaw, machineSummary] = await Promise.all([
+      store.latestScheduledRun(),
+      store.latestSyncRun ? store.latestSyncRun() : Promise.resolve(null),
+      store.machineSyncSummary ? store.machineSyncSummary() : Promise.resolve(null),
+    ]);
+    const lastSyncRun = lastSyncRunRaw ?? lastScheduledRun;
     return {
       databaseConfigured: true,
       databaseAvailable: true,
       autoSyncEnabled: schedule.enabled,
       schedule: { daysOfMonth: schedule.daysOfMonth, timeUtc8: schedule.timeUtc8, nextRunAt },
       lastScheduledRun,
+      lastSyncRun,
+      machineSummary,
+      resumableRun: toResumableSyncRun(lastSyncRun),
     };
   } catch {
     return {
@@ -295,6 +345,9 @@ export async function readAutoSyncStatus(
       autoSyncEnabled: schedule.enabled,
       schedule: { daysOfMonth: schedule.daysOfMonth, timeUtc8: schedule.timeUtc8, nextRunAt },
       lastScheduledRun: null,
+      lastSyncRun: null,
+      machineSummary: null,
+      resumableRun: null,
     };
   }
 }
