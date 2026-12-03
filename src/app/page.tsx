@@ -16,6 +16,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import SyncLoadingOverlay from "@/components/festo/SyncLoadingOverlay";
 import HermesAgentModule, { type HermesView } from "@/components/hermes/HermesAgentModule";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -509,16 +510,18 @@ export default function Home() {
         </div>
 
         <div className="header-settings">
-          <label className="language-setting">
-            <select
-              aria-label="Language / 语言"
-              value={language}
-              onChange={(event) => changeLanguage(event.target.value as Language)}
-            >
-              <option value="en">English</option>
-              <option value="zh">中文</option>
-            </select>
-          </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={zh}
+            aria-label={zh ? "切换为英文" : "Switch to Chinese"}
+            className={`language-switch ${zh ? "is-zh" : "is-en"}`}
+            onClick={() => changeLanguage(zh ? "en" : "zh")}
+          >
+            <span className="language-switch-thumb" aria-hidden="true" />
+            <span className="language-switch-opt">EN</span>
+            <span className="language-switch-opt">中文</span>
+          </button>
           <button
             type="button"
             className={`unified-agent-trigger ${activeModule === "hermes" ? "is-active" : ""}`}
@@ -963,7 +966,7 @@ export default function Home() {
               </Button>
             </div>
           </form>
-          {busy && (
+          {busy && !syncing && (
             <output className="query-progress">
               <LoaderCircle size={17} className="spin" />
               <span>{t(progress)}</span>
@@ -1136,6 +1139,12 @@ export default function Home() {
           onViewChange={setHermesView}
         />
       </section>
+      <SyncLoadingOverlay
+        open={syncing}
+        progress={progress}
+        language={language}
+        onCancel={() => abortRef.current?.abort()}
+      />
     </main>
   );
 }

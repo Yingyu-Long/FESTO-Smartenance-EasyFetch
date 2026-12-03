@@ -19,7 +19,7 @@ included.
    docker compose up -d
 5. Open http://localhost:3000
    - Check auto-sync logs anytime: `docker compose logs -f sync`
-   - Trigger a manual server sync anytime: `docker compose exec sync node scripts/sync-db.mjs`
+   - Trigger a manual server sync anytime: `docker compose exec sync node backend/db/sync-db.mjs`
 
 The database is stored in the Compose volume named postgres_data. `docker
 compose down` preserves it; `docker compose down -v` deletes it.
