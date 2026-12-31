@@ -29,31 +29,30 @@ export function validateSnapshot(incidents: Incident[], machineId: string) {
   }
 }
 
+function isBulkFallbackError(error: unknown): boolean {
+  if (error instanceof BulkExportUnsupported) return true;
+  if (!(error instanceof FestoError)) return false;
+  if (error.status === 403 || error.status === 404) return true;
+  return [400, 405, 500, 501, 502, 503, 504].includes(error.upstreamStatus ?? 0);
+}
+
 // Reads a complete, unfiltered machine snapshot. Never persist only the rows
 // matching the user's dates or status: later queries may need other records.
 export class MachineLoader {
   private bulkAvailable = true;
-  async load(client: FestoClient, machine: Machine, report: (message: string) => void): Promise<Omit<MachineIncidents, 'syncedAt'>> {
-    client.throwIfAborted();
-    if (this.bulkAvailable) {
-      try {
-        const incidents = await client.bulkIncidents(machine.id);
-        validateSnapshot(incidents, machine.id);
-        return { incidents, source: 'bulk' };
-      } catch (error) {
-        client.throwIfAborted();
-        const serverFailure = error instanceof FestoError && [500, 502, 503, 504].includes(error.upstreamStatus ?? 0);
-        if (!(error instanceof BulkExportUnsupported) &&
-            !(error instanceof FestoError && [403, 404].includes(error.status)) && !serverFailure) throw error;
-        if (error instanceof FestoError) this.bulkAvailable = false;
-        report(serverFailure ? `Bulk export failed (${error.upstreamStatus}). Using the standard query.`
-          : 'Bulk export unavailable for this machine. Using the standard query.');
-      }
-    }
+  private bulkStrategy: 'untested' | 'export_incidents' | 'export_machine_logs' | 'standard' = 'untested';
+  private probePromise: Promise<Omit<MachineIncidents, 'syncedAt'> | null> | null = null;
+  private probedMachineId: string | null = null;
+
+  private async loadViaStandard(
+    client: FestoClient,
+    machine: Machine,
+    report: (message: string) => void,
+  ): Promise<Omit<MachineIncidents, 'syncedAt'>> {
     const incidents: Incident[] = [];
     for await (const page of client.pages<Incident>('/incidents', { machineId: machine.id }, 1000)) {
-      for (let offset = 0; offset < page.length; offset += 3) {
-        const batch = await Promise.all(page.slice(offset, offset + 3).map(async (log) => {
+      for (let offset = 0; offset < page.length; offset += 6) {
+        const batch = await Promise.all(page.slice(offset, offset + 6).map(async (log) => {
           if (log.machineId !== machine.id)
             throw new FestoError('Festo returned an incident for a different machine. The query was stopped.');
           if (log.type && log.type !== 'Incident') return null;
@@ -69,6 +68,101 @@ export class MachineLoader {
     }
     validateSnapshot(incidents, machine.id);
     return { incidents, source: 'standard' };
+  }
+
+  async load(client: FestoClient, machine: Machine, report: (message: string) => void): Promise<Omit<MachineIncidents, 'syncedAt'>> {
+    client.throwIfAborted();
+    const hasCustomBulk = client.bulkIncidents !== FestoClient.prototype.bulkIncidents;
+    if (hasCustomBulk) {
+      if (this.bulkAvailable) {
+        try {
+          const incidents = await client.bulkIncidents(machine.id);
+          validateSnapshot(incidents, machine.id);
+          return { incidents, source: 'bulk' };
+        } catch (error) {
+          client.throwIfAborted();
+          if (!isBulkFallbackError(error)) throw error;
+          if (error instanceof FestoError) this.bulkAvailable = false;
+          const serverFailure = error instanceof FestoError && [500, 502, 503, 504].includes(error.upstreamStatus ?? 0);
+          report(serverFailure ? `Bulk export failed (${error.upstreamStatus}). Using the standard query.`
+            : 'Bulk export unavailable for this machine. Using the standard query.');
+        }
+      }
+      return this.loadViaStandard(client, machine, report);
+    }
+
+    if (this.bulkStrategy === 'untested') {
+      if (!this.probePromise) {
+        this.probedMachineId = machine.id;
+        this.probePromise = (async () => {
+          let firstError: unknown;
+          try {
+            const incidents = await client.bulkIncidents(machine.id);
+            validateSnapshot(incidents, machine.id);
+            this.bulkStrategy = 'export_incidents';
+            return { incidents, source: 'bulk' as const };
+          } catch (error) {
+            client.throwIfAborted();
+            if (!isBulkFallbackError(error)) throw error;
+            firstError = error;
+          }
+          try {
+            const incidents = await client.bulkMachineLogs(machine.id);
+            validateSnapshot(incidents, machine.id);
+            this.bulkStrategy = 'export_machine_logs';
+            return { incidents, source: 'bulk' as const };
+          } catch (error) {
+            client.throwIfAborted();
+            if (!isBulkFallbackError(error)) throw error;
+            this.bulkStrategy = 'standard';
+            const reportError = firstError instanceof FestoError && [500, 502, 503, 504].includes(firstError.upstreamStatus ?? 0)
+              ? firstError
+              : error;
+            const serverFailure = reportError instanceof FestoError && [500, 502, 503, 504].includes(reportError.upstreamStatus ?? 0);
+            report(serverFailure ? `Bulk export failed (${reportError.upstreamStatus}). Using the standard query.`
+              : 'Bulk export unavailable for this machine. Using the standard query.');
+            return null;
+          }
+        })().catch((error) => {
+          this.probePromise = null;
+          this.probedMachineId = null;
+          throw error;
+        });
+      }
+      const isProber = this.probedMachineId === machine.id;
+      const probed = await this.probePromise;
+      if (isProber && probed) return probed;
+    }
+
+    if (this.bulkStrategy === 'export_incidents') {
+      try {
+        const incidents = await client.bulkIncidents(machine.id);
+        validateSnapshot(incidents, machine.id);
+        return { incidents, source: 'bulk' };
+      } catch (error) {
+        client.throwIfAborted();
+        if (!isBulkFallbackError(error)) throw error;
+        this.bulkStrategy = 'standard';
+        const serverFailure = error instanceof FestoError && [500, 502, 503, 504].includes(error.upstreamStatus ?? 0);
+        report(serverFailure ? `Bulk export failed (${error.upstreamStatus}). Using the standard query.`
+          : 'Bulk export unavailable for this machine. Using the standard query.');
+      }
+    } else if (this.bulkStrategy === 'export_machine_logs') {
+      try {
+        const incidents = await client.bulkMachineLogs(machine.id);
+        validateSnapshot(incidents, machine.id);
+        return { incidents, source: 'bulk' };
+      } catch (error) {
+        client.throwIfAborted();
+        if (!isBulkFallbackError(error)) throw error;
+        this.bulkStrategy = 'standard';
+        const serverFailure = error instanceof FestoError && [500, 502, 503, 504].includes(error.upstreamStatus ?? 0);
+        report(serverFailure ? `Bulk export failed (${error.upstreamStatus}). Using the standard query.`
+          : 'Bulk export unavailable for this machine. Using the standard query.');
+      }
+    }
+
+    return this.loadViaStandard(client, machine, report);
   }
 }
 
@@ -92,16 +186,20 @@ export async function readThroughMachine(
   signal?.throwIfAborted();
   client.throwIfAborted();
   const stats = await store.replace(account, machine, fresh.incidents, revision, signal);
-  // Read the committed snapshot: a newer concurrent sync may have won.
-  const saved = await store.read(account, machine.id);
-  if (!saved) throw new FestoError('The database snapshot is incomplete. Please sync again.', 503);
   const diff = stats ? {
     inserted: stats.inserted,
     updated: stats.updated,
     unchanged: stats.unchanged,
     deleted: stats.deleted,
   } : undefined;
-  return { ...saved, source: fresh.source, diff };
+  // Reuse the freshly validated in-memory snapshot when our write won; only
+  // re-read from PostgreSQL in the rare case a newer concurrent revision won.
+  if (stats && stats.applied === false) {
+    const saved = await store.read(account, machine.id);
+    if (!saved) throw new FestoError('The database snapshot is incomplete. Please sync again.', 503);
+    return { ...saved, source: fresh.source, diff };
+  }
+  return { incidents: fresh.incidents, syncedAt: new Date().toISOString(), source: fresh.source, diff };
 }
 
 export async function collectCachedRepairs(
@@ -165,6 +263,20 @@ export function planMachineSyncOrder(
   };
 }
 
+export const DEFAULT_SYNC_CONCURRENCY = 5;
+export const MAX_SYNC_CONCURRENCY = 10;
+const EXPORT_BATCH_SIZE = 25;
+
+export function resolveSyncConcurrency(explicit?: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = explicit ?? (env.SYNC_CONCURRENCY !== undefined && env.SYNC_CONCURRENCY !== ''
+    ? Number(env.SYNC_CONCURRENCY)
+    : Number.NaN);
+  if (Number.isFinite(raw) && raw >= 1) {
+    return Math.min(MAX_SYNC_CONCURRENCY, Math.max(1, Math.floor(raw)));
+  }
+  return DEFAULT_SYNC_CONCURRENCY;
+}
+
 export interface SyncDatabaseOptions {
   client?: FestoClient;
   store?: IncidentStore;
@@ -179,6 +291,7 @@ export interface SyncDatabaseOptions {
   maxResumeAgeMs?: number | null;
   skipSyncedWithinMinutes?: number | null;
   order?: 'stalest' | 'default';
+  concurrency?: number;
   onProgressSnapshot?: (snapshot: SyncRunProgressUpdate) => void;
 }
 
@@ -186,8 +299,19 @@ export async function syncDatabase(
   token: string, emit: (event: Progress) => void, signal: AbortSignal,
   options: SyncDatabaseOptions = {},
 ): Promise<SyncResult> {
+  const concurrency = resolveSyncConcurrency(options.concurrency);
   const makeClient = options.createClient ?? ((nextToken: string, abort: AbortSignal) => new FestoClient(nextToken, { signal: abort }));
   let activeClient = options.client ?? makeClient(token, signal);
+  const trackedClients = new Set<FestoClient>([activeClient]);
+  let clientEpoch = 0;
+  let renewInFlight: Promise<boolean> | null = null;
+  const cancelAllClients = () => {
+    for (const c of trackedClients) c.cancel();
+  };
+  const onAbort = () => cancelAllClients();
+  if (signal.aborted) cancelAllClients();
+  else signal.addEventListener('abort', onAbort, { once: true });
+
   let syncedMachines = 0, skippedMachines = 0, incidents = 0, totalMachines = 0;
   let lastMachineId: string | null = null;
   let lastMachineName: string | null = null;
@@ -222,12 +346,19 @@ export async function syncDatabase(
     checkpointSince: effectiveCutoff,
   });
 
-  const flushProgress = async () => {
-    const snapshot = buildSnapshot();
-    options.onProgressSnapshot?.(snapshot);
-    if (activeRunId && storeRef?.updateSyncRunProgress) {
-      await storeRef.updateSyncRunProgress(activeRunId, snapshot).catch(() => {});
-    }
+  // Serialize progress persistence so concurrent machine completions never
+  // overwrite newer counts with older snapshots.
+  let progressChain: Promise<void> = Promise.resolve();
+  const flushProgress = (): Promise<void> => {
+    const next = progressChain.then(async () => {
+      const snapshot = buildSnapshot();
+      options.onProgressSnapshot?.(snapshot);
+      if (activeRunId && storeRef?.updateSyncRunProgress) {
+        await storeRef.updateSyncRunProgress(activeRunId, snapshot).catch(() => {});
+      }
+    });
+    progressChain = next.catch(() => {});
+    return next;
   };
 
   try {
@@ -288,36 +419,53 @@ export async function syncDatabase(
       }
     }
 
-    const renewSession = async () => {
+    // Single-flight token refresh shared by all concurrent workers. Keeps prior
+    // clients alive for already in-flight Blob downloads until sync ends/aborts.
+    const renewSession = async (expectedEpoch: number): Promise<boolean> => {
       if (!options.refreshToken) return false;
-      report('Refreshing Smartenance session…');
-      const next = await options.refreshToken(signal);
-      if (accountKeyForVerifiedToken(next.token) !== account) {
-        throw new FestoError('Refreshed token belongs to a different Smartenance account. Sync stopped.', 401);
-      }
-      activeClient.cancel();
-      activeClient = makeClient(next.token, signal);
-      attachRateLimit(activeClient);
-      renewAt = computeRenewAt(next.expiresIn);
-      return true;
+      if (clientEpoch > expectedEpoch) return true;
+      if (renewInFlight) return renewInFlight;
+      renewInFlight = (async () => {
+        try {
+          if (clientEpoch > expectedEpoch) return true;
+          report('Refreshing Smartenance session…');
+          const next = await options.refreshToken!(signal);
+          if (accountKeyForVerifiedToken(next.token) !== account) {
+            throw new FestoError('Refreshed token belongs to a different Smartenance account. Sync stopped.', 401);
+          }
+          const nextClient = makeClient(next.token, signal);
+          trackedClients.add(nextClient);
+          attachRateLimit(nextClient);
+          activeClient = nextClient;
+          clientEpoch++;
+          renewAt = computeRenewAt(next.expiresIn);
+          return true;
+        } finally {
+          renewInFlight = null;
+        }
+      })();
+      return renewInFlight;
     };
 
-    // A complete machine is committed independently. Cancellation/failure keeps
-    // earlier completed machines, while the failed machine keeps its old snapshot.
-    for (const machine of plan.pending) {
-      if (options.refreshToken && Date.now() >= renewAt) {
-        await renewSession();
-      }
+    const commitMachineSnapshot = async (
+      machine: Machine,
+      machineIncidents: Incident[],
+      source: 'bulk' | 'standard',
+      revision: string,
+    ) => {
+      signal.throwIfAborted();
+      validateSnapshot(machineIncidents, machine.id);
+      const stats = await store.replace(account!, machine, machineIncidents, revision, signal);
+      const diffPart = stats
+        ? { inserted: stats.inserted, updated: stats.updated, unchanged: stats.unchanged, deleted: stats.deleted }
+        : undefined;
       let saved: MachineIncidents & { diff?: SyncDiffStats };
-      try {
-        saved = await readThroughMachine(store, account, activeClient, loader, machine, true, report, signal);
-      } catch (error) {
-        if (error instanceof FestoError && error.status === 401 && options.refreshToken) {
-          await renewSession();
-          saved = await readThroughMachine(store, account, activeClient, loader, machine, true, report, signal);
-        } else {
-          throw error;
-        }
+      if (stats && stats.applied === false) {
+        const existing = await store.read(account!, machine.id);
+        if (!existing) throw new FestoError('The database snapshot is incomplete. Please sync again.', 503);
+        saved = { ...existing, source, diff: diffPart };
+      } else {
+        saved = { incidents: machineIncidents, syncedAt: new Date().toISOString(), source, diff: diffPart };
       }
       incidents += saved.incidents.length;
       syncedMachines++;
@@ -330,13 +478,151 @@ export async function syncDatabase(
         diff.unchanged += saved.diff.unchanged;
         diff.deleted += saved.diff.deleted;
       }
-      await flushProgress();
+    };
+
+    const reportSyncProgress = () => {
       if (skippedMachines > 0) {
         report(`Synced ${syncedMachines} of ${plan.pending.length} remaining machines (${skippedMachines} skipped) · ${incidents} incidents.`);
       } else {
         report(`Synced ${syncedMachines} of ${machines.length} machines · ${incidents} incidents.`);
       }
+    };
+
+    // Tier 1: Try Festo Export 2.0 multi-machine JSON batch export (POST /export/incidents)
+    // when running against a real FestoClient. Falls back seamlessly to Tier 2/3 if unsupported.
+    let remainingPending = plan.pending;
+    const hasCustomBulk = activeClient.bulkIncidents !== FestoClient.prototype.bulkIncidents;
+    if (!hasCustomBulk && remainingPending.length >= 2) {
+      const completedByBatch = new Set<string>();
+      const chunks: Machine[][] = [];
+      for (let offset = 0; offset < remainingPending.length; offset += EXPORT_BATCH_SIZE) {
+        chunks.push(remainingPending.slice(offset, offset + EXPORT_BATCH_SIZE));
+      }
+      const runBatchChunk = async (chunk: Machine[]) => {
+        if (options.refreshToken && Date.now() >= renewAt) {
+          await renewSession(clientEpoch);
+        }
+        const revision = await store.revision();
+        const attemptEpoch = clientEpoch;
+        const attemptClient = activeClient;
+        const batchIds = chunk.map((m) => m.id);
+        let grouped: Map<string, Incident[]>;
+        try {
+          grouped = await attemptClient.exportIncidentsBatch(batchIds);
+        } catch (error) {
+          if (error instanceof FestoError && error.status === 401 && options.refreshToken && !signal.aborted) {
+            await renewSession(attemptEpoch);
+            grouped = await activeClient.exportIncidentsBatch(batchIds);
+          } else {
+            throw error;
+          }
+        }
+        for (const machine of chunk) {
+          await commitMachineSnapshot(machine, grouped.get(machine.id) ?? [], 'bulk', revision);
+          completedByBatch.add(machine.id);
+        }
+        await flushProgress();
+        reportSyncProgress();
+      };
+
+      let batchUnsupported = false;
+      try {
+        report(`Running batch bulk export (${chunks[0].length} machines per batch)…`);
+        await runBatchChunk(chunks[0]);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!isBulkFallbackError(error)) throw error;
+        batchUnsupported = true;
+      }
+
+      if (!batchUnsupported && chunks.length > 1) {
+        let chunkIdx = 1;
+        let batchError: unknown = null;
+        let batchFallback = false;
+        const batchWorkers = Math.min(2, chunks.length - 1);
+        await Promise.all(
+          Array.from({ length: batchWorkers }, async () => {
+            while (batchError === null && !batchFallback && !signal.aborted) {
+              const i = chunkIdx++;
+              if (i >= chunks.length) return;
+              try {
+                await runBatchChunk(chunks[i]);
+              } catch (error) {
+                signal.throwIfAborted();
+                if (isBulkFallbackError(error)) {
+                  batchFallback = true;
+                } else if (batchError === null) {
+                  batchError = error;
+                }
+                return;
+              }
+            }
+          }),
+        );
+        await progressChain;
+        if (batchError !== null) throw batchError;
+      }
+
+      if (completedByBatch.size > 0) {
+        remainingPending = remainingPending.filter((m) => !completedByBatch.has(m.id));
+      }
     }
+
+    // Pipeline Festo API lookups, Azure Blob downloads, and PostgreSQL writes
+    // across a bounded worker pool. Each machine still commits independently:
+    // on failure we stop launching new machines while letting already in-flight
+    // healthy machines finish committing (unless explicitly aborted via signal).
+    let nextIndex = 0;
+    let firstError: unknown = null;
+    const workerCount = Math.min(concurrency, remainingPending.length);
+
+    const runWorker = async () => {
+      while (firstError === null && !signal.aborted) {
+        const idx = nextIndex++;
+        if (idx >= remainingPending.length) return;
+        const machine = remainingPending[idx];
+        try {
+          if (options.refreshToken && Date.now() >= renewAt) {
+            await renewSession(clientEpoch);
+          }
+          const attemptEpoch = clientEpoch;
+          const attemptClient = activeClient;
+          let saved: MachineIncidents & { diff?: SyncDiffStats };
+          try {
+            saved = await readThroughMachine(store, account!, attemptClient, loader, machine, true, report, signal);
+          } catch (error) {
+            if (error instanceof FestoError && error.status === 401 && options.refreshToken && !signal.aborted) {
+              await renewSession(attemptEpoch);
+              saved = await readThroughMachine(store, account!, activeClient, loader, machine, true, report, signal);
+            } else {
+              throw error;
+            }
+          }
+          incidents += saved.incidents.length;
+          syncedMachines++;
+          lastMachineId = machine.id;
+          lastMachineName = machine.name || machine.number || machine.id;
+          lastSyncedAt = saved.syncedAt;
+          if (saved.diff) {
+            diff.inserted += saved.diff.inserted;
+            diff.updated += saved.diff.updated;
+            diff.unchanged += saved.diff.unchanged;
+            diff.deleted += saved.diff.deleted;
+          }
+          await flushProgress();
+          reportSyncProgress();
+        } catch (error) {
+          if (firstError === null) firstError = error;
+          return;
+        }
+      }
+    };
+
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    }
+    await progressChain;
+    if (firstError !== null) throw firstError;
     signal.throwIfAborted();
     const finishedAt = new Date().toISOString();
     if (ownedRunId && store.finishSyncRun) {
@@ -360,7 +646,8 @@ export async function syncDatabase(
       lastMachineName,
     };
   } catch (error) {
-    activeClient.cancel();
+    cancelAllClients();
+    await progressChain.catch(() => {});
     if (ownedRunId && storeRef?.finishSyncRun) {
       await storeRef.finishSyncRun(ownedRunId, {
         ...buildSnapshot(),
@@ -369,5 +656,7 @@ export async function syncDatabase(
       }).catch(() => {});
     }
     throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
   }
 }

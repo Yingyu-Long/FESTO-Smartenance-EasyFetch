@@ -63,6 +63,8 @@ export function bulkRecords(value: unknown): ObjectValue[] {
       // Do not mistake a paged or truncated result for a complete export.
       if (item.total !== entries.length || (item.offset != null && item.offset !== 0) ||
           (item.count != null && item.count !== entries.length)) throw new BulkExportUnsupported();
+    } else if ("incidents" in item && Array.isArray(item.incidents)) {
+      entries = item.incidents;
     } else if (typeof item.id === "string" && "repairTasks" in item) entries = [item];
     else throw new BulkExportUnsupported();
   }
@@ -149,4 +151,25 @@ export function normalizeBulkIncidents(
     });
   }
   return result;
+}
+
+export function normalizeBatchBulkIncidents(
+  records: ObjectValue[],
+  machineIds: string[],
+  definitions = new Map<string, ObjectValue>(),
+): Map<string, Incident[]> {
+  const groupedRecords = new Map<string, ObjectValue[]>();
+  for (const machineId of machineIds) groupedRecords.set(machineId, []);
+  for (const item of records) {
+    const owner = item.machineId ?? (item.machine ? object(item.machine).id : undefined);
+    if (typeof owner !== "string" || !groupedRecords.has(owner)) {
+      throw new BulkExportUnsupported();
+    }
+    groupedRecords.get(owner)!.push(item);
+  }
+  const normalized = new Map<string, Incident[]>();
+  for (const [machineId, bucket] of groupedRecords.entries()) {
+    normalized.set(machineId, normalizeBulkIncidents(bucket, machineId, definitions));
+  }
+  return normalized;
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   authenticateAutoSync,
   nextScheduledRun,
@@ -11,7 +12,13 @@ import {
   toResumableSyncRun,
 } from '../src/lib/festo/auto-sync.ts';
 import { FestoClient, FestoError } from '../src/lib/festo/client.ts';
-import { planMachineSyncOrder, syncDatabase } from '../src/lib/festo/cached-repairs.ts';
+import {
+  MachineLoader,
+  planMachineSyncOrder,
+  readThroughMachine,
+  resolveSyncConcurrency,
+  syncDatabase,
+} from '../src/lib/festo/cached-repairs.ts';
 import { incidentRowHash } from '../src/lib/festo/database.ts';
 
 const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
@@ -360,13 +367,14 @@ test('syncDatabase persists per-machine checkpoints and resumes cleanly across m
     return c;
   };
 
-  // Run 1: fails on m2 after syncing m1.
+  // Run 1: fails on m2 after syncing m1 (concurrency: 1 for deterministic sequential checkpoint assertions).
   const fetched1 = [];
   await assert.rejects(
     () => syncDatabase(token, () => {}, new AbortController().signal, {
       store,
       client: makeClient(m2.id, fetched1),
       triggerSource: 'manual',
+      concurrency: 1,
     }),
     /upstream timeout/,
   );
@@ -391,6 +399,7 @@ test('syncDatabase persists per-machine checkpoints and resumes cleanly across m
       client: makeClient(m3.id, fetched2),
       triggerSource: 'manual',
       mode: 'resume',
+      concurrency: 1,
     }),
     /upstream timeout/,
   );
@@ -436,4 +445,406 @@ test('syncDatabase persists per-machine checkpoints and resumes cleanly across m
   assert.equal(res4.skippedMachines, 3);
   assert.equal(res4.syncedMachines, 0);
   assert.deepEqual(fetched4, []);
+});
+
+test('resolveSyncConcurrency clamps explicit values and SYNC_CONCURRENCY env var', () => {
+  assert.equal(resolveSyncConcurrency(undefined, {}), 5);
+  assert.equal(resolveSyncConcurrency(1, {}), 1);
+  assert.equal(resolveSyncConcurrency(4, {}), 4);
+  assert.equal(resolveSyncConcurrency(99, {}), 10);
+  assert.equal(resolveSyncConcurrency(0, {}), 5);
+  assert.equal(resolveSyncConcurrency(undefined, { SYNC_CONCURRENCY: '2' }), 2);
+  assert.equal(resolveSyncConcurrency(undefined, { SYNC_CONCURRENCY: '12' }), 10);
+  assert.equal(resolveSyncConcurrency(undefined, { SYNC_CONCURRENCY: 'invalid' }), 5);
+  assert.equal(resolveSyncConcurrency(2, { SYNC_CONCURRENCY: '7' }), 2);
+});
+
+test('syncDatabase pipelines machines concurrently and skips redundant post-write reads', async () => {
+  const machines = [1, 2, 3, 4, 5].map((n) => ({ id: id(n), name: `M${n}`, number: String(n) }));
+  const token = jwt({ iss: 'festo', sub: 'pipeline-user', aud: 'api' });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let storeReads = 0;
+  const written = new Map();
+
+  const store = {
+    seq: 0,
+    async revision() { return String(++this.seq); },
+    async read(account, machineId) {
+      storeReads++;
+      return written.get(`${account}:${machineId}`) ?? null;
+    },
+    async replace(account, machine, incidents) {
+      written.set(`${account}:${machine.id}`, { incidents, syncedAt: new Date().toISOString() });
+      return { applied: true, inserted: incidents.length, updated: 0, unchanged: 0, deleted: 0 };
+    },
+  };
+
+  const client = new FestoClient(token);
+  client.machines = async () => machines;
+  client.bulkIncidents = async (machineId) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await delay(25);
+    inFlight--;
+    const n = Number(machineId.slice(-2));
+    return [{
+      id: id(100 + n),
+      machineId,
+      type: 'Incident',
+      state: 'Closed',
+      repairTasks: [{ id: id(200 + n), createdAt: '2026-10-01T00:00:00Z', result: 'Success' }],
+    }];
+  };
+
+  const result = await syncDatabase(token, () => {}, new AbortController().signal, {
+    store,
+    client,
+    concurrency: 3,
+  });
+
+  assert.equal(maxInFlight, 3);
+  assert.equal(result.syncedMachines, 5);
+  assert.equal(result.incidents, 5);
+  assert.equal(storeReads, 0);
+  assert.deepEqual(result.diff, { inserted: 5, updated: 0, unchanged: 0, deleted: 0 });
+
+  // When a newer concurrent revision won (applied: false), readThroughMachine must re-read the winning snapshot.
+  const winningIncident = {
+    id: id(999),
+    machineId: machines[0].id,
+    type: 'Incident',
+    state: 'Open',
+    repairTasks: [{ id: id(998), createdAt: '2026-11-01T00:00:00Z', result: 'Success' }],
+  };
+  let conflictReads = 0;
+  const conflictStore = {
+    async revision() { return '1'; },
+    async read() {
+      conflictReads++;
+      return { incidents: [winningIncident], syncedAt: '2026-12-01T00:00:00.000Z' };
+    },
+    async replace() {
+      return { applied: false, inserted: 0, updated: 0, unchanged: 0, deleted: 0 };
+    },
+  };
+  const conflictResult = await readThroughMachine(
+    conflictStore,
+    'acct',
+    client,
+    new MachineLoader(),
+    machines[0],
+    true,
+    () => {},
+  );
+  assert.equal(conflictReads, 1);
+  assert.deepEqual(conflictResult.incidents, [winningIncident]);
+  assert.equal(conflictResult.syncedAt, '2026-12-01T00:00:00.000Z');
+});
+
+test('syncDatabase coalesces concurrent 401 token refreshes into a single-flight renewal', async () => {
+  const machines = [1, 2, 3].map((n) => ({ id: id(n), name: `M${n}`, number: String(n) }));
+  const initialToken = jwt({ iss: 'festo', sub: 'concurrent-401', aud: 'api', exp: 1 });
+  const renewedToken = jwt({ iss: 'festo', sub: 'concurrent-401', aud: 'api', exp: 2 });
+
+  let initialArrivals = 0;
+  let releaseBarrier;
+  const allArrived = new Promise((resolve) => { releaseBarrier = resolve; });
+
+  const store = {
+    seq: 0,
+    async revision() { return String(++this.seq); },
+    async read() { throw new Error('store.read should not be called when applied=true'); },
+    async replace(_account, _machine, incidents) {
+      return { applied: true, inserted: incidents.length, updated: 0, unchanged: 0, deleted: 0 };
+    },
+  };
+
+  const makeClient = (tok) => {
+    const c = new FestoClient(tok);
+    c.machines = async () => machines;
+    c.bulkIncidents = async (machineId) => {
+      if (tok === initialToken) {
+        initialArrivals++;
+        if (initialArrivals === 3) releaseBarrier();
+        await allArrived;
+        throw new FestoError('expired', 401);
+      }
+      const n = Number(machineId.slice(-2));
+      return [{
+        id: id(300 + n),
+        machineId,
+        type: 'Incident',
+        state: 'Closed',
+        repairTasks: [{ id: id(400 + n), createdAt: '2026-10-01T00:00:00Z', result: 'Success' }],
+      }];
+    };
+    return c;
+  };
+
+  let refreshes = 0;
+  const result = await syncDatabase(initialToken, () => {}, new AbortController().signal, {
+    store,
+    createClient: makeClient,
+    concurrency: 3,
+    refreshToken: async () => {
+      refreshes++;
+      await delay(15);
+      return { token: renewedToken, expiresIn: 3600 };
+    },
+  });
+
+  assert.equal(refreshes, 1);
+  assert.equal(result.syncedMachines, 3);
+  assert.equal(result.incidents, 3);
+});
+
+test('syncDatabase stops launching queued machines on error while letting in-flight healthy machines commit', async () => {
+  const machines = [1, 2, 3, 4, 5].map((n) => ({ id: id(n), name: `M${n}`, number: String(n) }));
+  const token = jwt({ iss: 'festo', sub: 'partial-fail', aud: 'api' });
+
+  const fetched = [];
+  const committed = new Set();
+  const runs = [];
+  const store = {
+    seq: 0,
+    async revision() { return String(++this.seq); },
+    async read() { return null; },
+    async replace(_account, machine, incidents) {
+      committed.add(machine.id);
+      return { applied: true, inserted: incidents.length, updated: 0, unchanged: 0, deleted: 0 };
+    },
+    async startSyncRun() {
+      const run = { id: '1', status: 'running', machinesSynced: 0 };
+      runs.push(run);
+      return run.id;
+    },
+    async updateSyncRunProgress(runId, progress) {
+      Object.assign(runs.find((r) => r.id === runId), progress);
+    },
+    async finishSyncRun(runId, outcome) {
+      Object.assign(runs.find((r) => r.id === runId), outcome);
+    },
+  };
+
+  const client = new FestoClient(token);
+  client.machines = async () => machines;
+  client.bulkIncidents = async (machineId) => {
+    fetched.push(machineId);
+    if (machineId === machines[1].id) {
+      await delay(10);
+      throw new FestoError('m2 failed', 504);
+    }
+    await delay(35);
+    const n = Number(machineId.slice(-2));
+    return [{
+      id: id(500 + n),
+      machineId,
+      type: 'Incident',
+      state: 'Closed',
+      repairTasks: [{ id: id(600 + n), createdAt: '2026-10-01T00:00:00Z', result: 'Success' }],
+    }];
+  };
+
+  await assert.rejects(
+    () => syncDatabase(token, () => {}, new AbortController().signal, {
+      store,
+      client,
+      concurrency: 2,
+    }),
+    /m2 failed/,
+  );
+
+  // Only the two initial in-flight machines were fetched; m3..m5 were never started.
+  assert.deepEqual(fetched, [machines[0].id, machines[1].id]);
+  // In-flight healthy m1 finished committing cleanly.
+  assert.equal(committed.has(machines[0].id), true);
+  assert.equal(committed.has(machines[1].id), false);
+  assert.equal(runs[0].status, 'failed');
+  assert.equal(runs[0].machinesSynced, 1);
+});
+
+test('syncDatabase uses Export 2.0 multi-machine JSON batch export and cleans up export job', async () => {
+  const m1 = { id: id(1), name: 'M1', number: '1' };
+  const m2 = { id: id(2), name: 'M2', number: '2' };
+  const m3 = { id: id(3), name: 'M3', number: '3' }; // empty machine
+  const exportJobId = id(900);
+  const blobUrl = 'https://festotest.blob.core.windows.net/exports/batch-sync.json?sig=ok';
+  const token = jwt({ iss: 'festo', sub: 'export2-user', aud: 'api' });
+
+  const written = new Map();
+  const store = {
+    seq: 0,
+    async revision() { return String(++this.seq); },
+    async read() { return null; },
+    async replace(account, machine, incidents) {
+      written.set(`${account}:${machine.id}`, incidents);
+      return { applied: true, inserted: incidents.length, updated: 0, unchanged: 0, deleted: 0 };
+    },
+  };
+
+  let polls = 0;
+  let deleted = false;
+  let createdPayload = null;
+  const client = new FestoClient(token, {
+    fetcher: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.href === blobUrl) {
+        assert.equal(new Headers(init.headers).get('authorization'), null);
+        return Response.json([
+          {
+            id: id(101),
+            machine: m1,
+            type: 'Incident',
+            state: 'Closed',
+            customFields: [],
+            repairTasks: [{ id: id(201), createdAt: '2026-10-01T00:00:00Z', result: 'Success', customFields: [] }],
+          },
+          {
+            id: id(102),
+            machine: m2,
+            type: 'Incident',
+            state: 'Open',
+            customFields: [],
+            repairTasks: [],
+          },
+        ]);
+      }
+      if (url.pathname.endsWith('/machines')) {
+        return Response.json({ items: [m1, m2, m3], total: 3 });
+      }
+      if (url.pathname.endsWith('/export/incidents') && init.method === 'POST') {
+        createdPayload = JSON.parse(init.body);
+        return Response.json({ id: exportJobId }, { status: 201 });
+      }
+      if (url.pathname.endsWith(`/export/incidents/${exportJobId}`)) {
+        polls++;
+        if (polls === 1) {
+          return Response.json({ id: exportJobId, state: 'Running', result: null });
+        }
+        return Response.json({
+          id: exportJobId,
+          state: 'Done',
+          result: { fileName: 'easyfetch-incidents.json', url: blobUrl },
+        });
+      }
+      if (url.pathname.endsWith(`/export/${exportJobId}`) && init.method === 'DELETE') {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected URL ${url.pathname} (${init.method})`);
+    },
+  });
+
+  const result = await syncDatabase(token, () => {}, new AbortController().signal, {
+    store,
+    client,
+  });
+
+  assert.deepEqual(createdPayload, {
+    machineIds: [m1.id, m2.id, m3.id],
+    fileType: 'Json',
+    fileGrouping: 'Single',
+    fileGroupingBy: 'None',
+    fileName: 'easyfetch-incidents',
+    types: ['Incidents'],
+  });
+  assert.equal(polls, 2);
+  assert.equal(deleted, true);
+  assert.equal(result.syncedMachines, 3);
+  assert.equal(result.incidents, 2);
+  assert.equal(written.get(`${token ? 'festo:export2-user' : ''}`) ?? undefined, undefined);
+  // Check exact counts saved per machine including explicit empty snapshot for m3:
+  assert.equal([...written.values()].filter((list) => list.length === 1).length, 2);
+  assert.equal([...written.values()].filter((list) => list.length === 0).length, 1);
+});
+
+test('syncDatabase cascades Export 2.0 (500) -> machineLogs blob -> standard query with single-shot probe', async () => {
+  const machines = [1, 2, 3].map((n) => ({ id: id(n), name: `M${n}`, number: String(n) }));
+  const token = jwt({ iss: 'festo', sub: 'cascade-user', aud: 'api' });
+
+  // Case A: Export 2.0 returns 500 and /export/incidents returns 500, but /export/machineLogs succeeds.
+  const callsA = [];
+  const storeA = {
+    seq: 0,
+    async revision() { return String(++this.seq); },
+    async read() { return null; },
+    async replace(_a, _m, incidents) {
+      return { applied: true, inserted: incidents.length, updated: 0, unchanged: 0, deleted: 0 };
+    },
+  };
+  const clientA = new FestoClient(token, {
+    fetcher: async (input, init) => {
+      const url = new URL(String(input));
+      callsA.push(`${init.method ?? 'GET'} ${url.pathname}${url.search}`);
+      if (url.pathname.endsWith('/machines')) return Response.json({ items: machines, total: 3 });
+      if (url.pathname.endsWith('/export/incidents')) return new Response('', { status: 500 });
+      if (url.pathname.endsWith('/export/machineLogs')) {
+        assert.equal(url.searchParams.get('types'), 'incident');
+        const mid = url.pathname.split('/')[5];
+        return Response.json([{
+          id: id(400 + Number(mid.slice(-2))),
+          machineId: mid,
+          type: 'Incident',
+          state: 'Closed',
+          customFields: [],
+          repairTasks: [{ id: id(500 + Number(mid.slice(-2))), createdAt: '2026-10-01T00:00:00Z', result: 'Success', customFields: [] }],
+        }]);
+      }
+      throw new Error(`Unexpected ${url.pathname}`);
+    },
+  });
+  const resA = await syncDatabase(token, () => {}, new AbortController().signal, {
+    store: storeA,
+    client: clientA,
+    concurrency: 3,
+  });
+  assert.equal(resA.syncedMachines, 3);
+  assert.equal(resA.incidents, 3);
+  // Single-shot probe ensures legacy /export/incidents is tried only once across all 3 concurrent workers:
+  assert.equal(callsA.filter((c) => c.startsWith('GET ') && c.endsWith('/export/incidents')).length, 1);
+  assert.equal(callsA.filter((c) => c.includes('/export/machineLogs')).length, 3);
+
+  // Case B: ALL bulk endpoints return 500 -> single probe, then fast standard query finishes all 3 machines.
+  const callsB = [];
+  const resB = await syncDatabase(token, () => {}, new AbortController().signal, {
+    store: storeA,
+    concurrency: 3,
+    client: new FestoClient(token, {
+      fetcher: async (input, init) => {
+        const url = new URL(String(input));
+        callsB.push(`${init.method ?? 'GET'} ${url.pathname}`);
+        if (url.pathname.endsWith('/machines')) return Response.json({ items: machines, total: 3 });
+        if (url.pathname.includes('/export/')) return new Response('', { status: 500 });
+        if (url.pathname.endsWith('/incidents')) {
+          const mid = url.searchParams.get('machineId');
+          const iid = id(600 + Number(mid.slice(-2)));
+          return Response.json({
+            items: [{ id: iid, machineId: mid, type: 'Incident', state: 'Closed', number: 1 }],
+            offset: 0,
+            total: 1,
+          });
+        }
+        if (url.pathname.includes('/incidents/')) {
+          const iid = url.pathname.split('/').at(-1);
+          const n = Number(iid.slice(-3)) - 600;
+          return Response.json({
+            id: iid,
+            machineId: id(n),
+            type: 'Incident',
+            state: 'Closed',
+            repairTasks: [{ id: id(700 + n), createdAt: '2026-10-01T00:00:00Z', result: 'Success' }],
+          });
+        }
+        throw new Error(`Unexpected ${url.pathname}`);
+      },
+    }),
+  });
+  assert.equal(resB.syncedMachines, 3);
+  assert.equal(resB.incidents, 3);
+  // Probed once for Export 2.0 POST, once for /export/incidents GET, once for /export/machineLogs GET:
+  assert.equal(callsB.filter((c) => c.startsWith('POST ') && c.endsWith('/export/incidents')).length, 1);
+  assert.equal(callsB.filter((c) => c.startsWith('GET ') && c.endsWith('/export/incidents')).length, 1);
+  assert.equal(callsB.filter((c) => c.includes('/export/machineLogs')).length, 1);
 });

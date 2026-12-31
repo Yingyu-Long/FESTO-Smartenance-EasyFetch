@@ -5,7 +5,7 @@ import { plainText } from "./plain-text.ts";
 import { allCustomFields, repairCustomFields } from "./custom-fields.ts";
 import {
   BulkExportUnsupported, bulkDownloadUrl, bulkRecords, fieldDefinitions,
-  needsFieldDefinitions, normalizeBulkIncidents, parseBulkDocument,
+  needsFieldDefinitions, normalizeBatchBulkIncidents, normalizeBulkIncidents, parseBulkDocument,
 } from "./bulk-export.ts";
 export const API_BASE = "https://api.festo.com/apps/smartenance/v1";
 export const AUTH_POLICIES = ["b2c_1_apisignin_ropc", "b2c_1_ropc_apisignin"] as const;
@@ -14,9 +14,47 @@ const INCIDENT_PAGE_SIZE = 1000;
 // Shared by all clients in this local server, including concurrent browser tabs.
 let nextRequestAt = 0;
 let cooldownUntil = 0;
-const BASE_REQUEST_INTERVAL_MS = 500;
+function configuredPositiveInt(rawValue: string | undefined, min: number, max: number, fallback: number): number {
+  const raw = Number(rawValue);
+  if (Number.isFinite(raw) && raw >= min && raw <= max) return Math.round(raw);
+  return fallback;
+}
+const BASE_REQUEST_INTERVAL_MS = configuredPositiveInt(process.env.FESTO_REQUEST_INTERVAL_MS, 25, 5000, 100);
+const DEFAULT_API_CONCURRENCY = configuredPositiveInt(process.env.FESTO_API_CONCURRENCY, 1, 16, 8);
+const DEFAULT_REQUEST_TIMEOUT_MS = configuredPositiveInt(process.env.FESTO_REQUEST_TIMEOUT_MS, 5000, 300000, 60000);
+const DEFAULT_BULK_TIMEOUT_MS = configuredPositiveInt(process.env.FESTO_BULK_TIMEOUT_MS, 10000, 600000, 180000);
 let requestIntervalMs = BASE_REQUEST_INTERVAL_MS;
 let lastRateLimitAt = 0;
+let activeApiRequests = 0;
+const apiWaiters: Array<() => void> = [];
+
+async function withApiSlot<T>(limit: number, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  while (activeApiRequests >= limit) {
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = apiWaiters.indexOf(wake);
+        if (idx >= 0) apiWaiters.splice(idx, 1);
+        reject(signal?.reason);
+      };
+      const wake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      apiWaiters.push(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  signal?.throwIfAborted();
+  activeApiRequests++;
+  try {
+    return await fn();
+  } finally {
+    activeApiRequests--;
+    const next = apiWaiters.shift();
+    if (next) next();
+  }
+}
 
 export function retryAfterMs(headers: Headers, now = Date.now(), fallbackMs = 60000) {
   const waits = [headers.get("Retry-After"), headers.get("X-Retry-After")]
@@ -72,13 +110,28 @@ export class FestoClient {
   private fetcher: typeof fetch;
   private signal: AbortSignal;
   private abort = new AbortController();
+  private apiConcurrency: number;
+  private requestTimeoutMs: number;
+  private bulkTimeoutMs: number;
   onRateLimit?: (seconds: number) => void;
   private definitions?: Promise<Map<string, Record<string, unknown>>>;
-  constructor(token: string, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}) {
+  constructor(
+    token: string,
+    options: {
+      fetcher?: typeof fetch;
+      signal?: AbortSignal;
+      apiConcurrency?: number;
+      requestTimeoutMs?: number;
+      bulkTimeoutMs?: number;
+    } = {},
+  ) {
     this.token = validateToken(token);
     this.fetcher = options.fetcher ?? fetch;
     this.signal = options.signal
       ? AbortSignal.any([options.signal, this.abort.signal]) : this.abort.signal;
+    this.apiConcurrency = options.apiConcurrency ?? DEFAULT_API_CONCURRENCY;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.bulkTimeoutMs = options.bulkTimeoutMs ?? DEFAULT_BULK_TIMEOUT_MS;
   }
   cancel() { this.abort.abort(); }
   throwIfAborted() { this.signal.throwIfAborted(); }
@@ -87,28 +140,41 @@ export class FestoClient {
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
     return this.readWithRetry(url);
   }
-  private async readWithRetry(url: URL, bulk = false, authenticated = true): Promise<unknown> {
+  private async readWithRetry(
+    url: URL,
+    bulk = false,
+    authenticated = true,
+    initOverride?: { method?: string; body?: string },
+  ): Promise<unknown> {
     let rateLimitRetries = 0;
     let transientRetries = 0;
+    const isMutating = Boolean(initOverride?.method && initOverride.method !== "GET");
     while (true) {
       this.signal?.throwIfAborted();
-      if (cooldownUntil > Date.now()) {
-        const remaining = cooldownUntil - Date.now();
-        if (remaining > 300000)
-          throw new FestoError(`Festo is rate limited. Please wait at least ${Math.ceil(remaining / 1000)} seconds before trying again.`, 429);
-        this.onRateLimit?.(Math.ceil(remaining / 1000));
-      }
-      await waitForRequest(this.signal);
       try {
-        return await this.request(url, bulk, authenticated);
+        // Signed Azure Blob downloads do not hit Festo's rate-limited API gateway;
+        // only throttle and concurrency-gate authenticated requests to api.festo.com.
+        if (authenticated) {
+          return await withApiSlot(this.apiConcurrency, this.signal, async () => {
+            if (cooldownUntil > Date.now()) {
+              const remaining = cooldownUntil - Date.now();
+              if (remaining > 300000)
+                throw new FestoError(`Festo is rate limited. Please wait at least ${Math.ceil(remaining / 1000)} seconds before trying again.`, 429);
+              this.onRateLimit?.(Math.ceil(remaining / 1000));
+            }
+            await waitForRequest(this.signal);
+            return await this.request(url, bulk, authenticated, initOverride);
+          });
+        }
+        return await this.request(url, bulk, authenticated, initOverride);
       } catch (error) {
         this.signal.throwIfAborted();
         if (!(error instanceof FestoError)) throw error;
         if (error.status !== 429) {
-          // Retry only temporary transport/HTTP failures of these read-only GETs.
+          // Retry only temporary transport/HTTP failures of read-only GETs.
           // Invalid JSON, permissions and record validation failures are not retryable.
           const wait = Math.max(error.retryMs ?? 0, 1000 * 2 ** transientRetries);
-          if (!error.retryable || transientRetries >= 2 || wait > 300000) throw error;
+          if (isMutating || !error.retryable || transientRetries >= 3 || wait > 300000) throw error;
           transientRetries++;
           await delay(wait, undefined, { signal: this.signal });
           continue;
@@ -122,17 +188,25 @@ export class FestoClient {
       }
     }
   }
-  private async request(url: URL, bulk: boolean, authenticated: boolean): Promise<unknown> {
+  private async request(
+    url: URL,
+    bulk: boolean,
+    authenticated: boolean,
+    initOverride?: { method?: string; body?: string },
+  ): Promise<unknown> {
     this.signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(bulk ? 120000 : 30000);
+    const method = initOverride?.method ?? "GET";
+    const timeout = AbortSignal.timeout(bulk ? this.bulkTimeoutMs : this.requestTimeoutMs);
     let response: Response;
     try {
       response = await this.fetcher(url, {
-        method: "GET",
+        method,
         headers: {
           ...(authenticated ? { Authorization: `Bearer ${this.token}`, "SMRTNC-LANGUAGE": "en" } : {}),
+          ...(initOverride?.body !== undefined ? { "Content-Type": "application/json" } : {}),
           Accept: "application/json",
         },
+        ...(initOverride?.body !== undefined ? { body: initOverride.body } : {}),
         redirect: "manual",
         cache: "no-store",
         credentials: "omit",
@@ -187,7 +261,9 @@ export class FestoClient {
       // Report only fixed operation names, never IDs, tokens or signed blob URLs.
       const path = url.pathname;
       const operation = !authenticated ? "downloading bulk export"
+        : path.endsWith("/export/machineLogs") ? "reading machine log export"
         : path.endsWith("/export/incidents") ? "reading bulk export"
+        : path.includes("/export/") ? "reading export job"
         : path.includes("/customfields/") ? "loading custom fields"
         : path.endsWith("/machines") ? "loading machines"
         : path.endsWith("/incidents") ? "reading incident list"
@@ -224,6 +300,7 @@ export class FestoClient {
           reader.releaseLock();
         }
       }
+      if (response.status === 204) return null;
       return await response.json();
     } catch (error) {
       this.signal.throwIfAborted();
@@ -235,26 +312,107 @@ export class FestoClient {
       throw failure;
     }
   }
+  private async fieldDefinitionsMap(): Promise<Map<string, Record<string, unknown>>> {
+    // Export values lack display labels. Load the definitions once per query,
+    // including task fields, and join by ID before the existing CSV mapping.
+    this.definitions ??= (async () => {
+      const incidents = fieldDefinitions(await this.get("/customfields/incidents"));
+      const tasks = fieldDefinitions(await this.get("/customfields/tasks"));
+      return new Map([...incidents, ...tasks]);
+    })().catch((error) => {
+      this.definitions = undefined;
+      throw error;
+    });
+    return this.definitions;
+  }
+  private async resolveBulkDocument(document: unknown): Promise<unknown> {
+    const download = bulkDownloadUrl(document);
+    return download ? await this.readWithRetry(download, true, false) : document;
+  }
   async bulkIncidents(machineId: string): Promise<Incident[]> {
     let document = await this.readWithRetry(
       new URL(`${API_BASE}/machines/${encodeURIComponent(machineId)}/export/incidents`), true,
     );
-    const download = bulkDownloadUrl(document);
-    if (download) document = await this.readWithRetry(download, true, false);
+    document = await this.resolveBulkDocument(document);
     this.throwIfAborted();
     const records = bulkRecords(document);
-    let definitions: Map<string, Record<string, unknown>> | undefined;
-    if (needsFieldDefinitions(records)) {
-      // Export values lack display labels. Load the definitions once per query,
-      // including task fields, and join by ID before the existing CSV mapping.
-      this.definitions ??= (async () => {
-        const incidents = fieldDefinitions(await this.get("/customfields/incidents"));
-        const tasks = fieldDefinitions(await this.get("/customfields/tasks"));
-        return new Map([...incidents, ...tasks]);
-      })();
-      definitions = await this.definitions;
-    }
+    const definitions = needsFieldDefinitions(records) ? await this.fieldDefinitionsMap() : undefined;
     return normalizeBulkIncidents(records, machineId, definitions);
+  }
+  async bulkMachineLogs(machineId: string): Promise<Incident[]> {
+    const url = new URL(`${API_BASE}/machines/${encodeURIComponent(machineId)}/export/machineLogs`);
+    url.searchParams.set("types", "incident");
+    let document = await this.readWithRetry(url, true);
+    document = await this.resolveBulkDocument(document);
+    this.throwIfAborted();
+    const records = bulkRecords(document);
+    const definitions = needsFieldDefinitions(records) ? await this.fieldDefinitionsMap() : undefined;
+    return normalizeBulkIncidents(records, machineId, definitions);
+  }
+  async exportIncidentsBatch(machineIds: string[]): Promise<Map<string, Incident[]>> {
+    if (machineIds.length === 0) return new Map();
+    const created = (await this.readWithRetry(
+      new URL(`${API_BASE}/export/incidents`),
+      false,
+      true,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          machineIds,
+          fileType: "Json",
+          fileGrouping: "Single",
+          fileGroupingBy: "None",
+          fileName: "easyfetch-incidents",
+          types: ["Incidents"],
+        }),
+      },
+    )) as { id?: string } | null;
+    const exportId = created?.id;
+    if (typeof exportId !== "string" || !UUID.test(exportId)) throw new BulkExportUnsupported();
+    try {
+      const deadline = Date.now() + this.bulkTimeoutMs;
+      let pollWaitMs = 1000;
+      let resultUrl: string | undefined;
+      while (true) {
+        this.throwIfAborted();
+        const status = (await this.readWithRetry(
+          new URL(`${API_BASE}/export/incidents/${encodeURIComponent(exportId)}`),
+        )) as {
+          state?: string;
+          result?: { fileName?: string | null; url?: string | null } | null;
+        } | null;
+        const state = status?.state;
+        if (state === "Done") {
+          const fileName = status?.result?.fileName ?? "";
+          if (/\.(zip|xlsx|csv)$/i.test(fileName)) throw new BulkExportUnsupported();
+          if (typeof status?.result?.url !== "string" || !status.result.url) throw new BulkExportUnsupported();
+          resultUrl = status.result.url;
+          break;
+        }
+        if (state === "Error" || state === "Cancelled" || (state !== "Idle" && state !== "Running")) {
+          throw new BulkExportUnsupported();
+        }
+        if (Date.now() >= deadline) throw new BulkExportUnsupported();
+        await delay(Math.min(pollWaitMs, Math.max(100, deadline - Date.now())), undefined, { signal: this.signal });
+        pollWaitMs = Math.min(3000, pollWaitMs + 500);
+      }
+      const download = bulkDownloadUrl(resultUrl);
+      if (!download) throw new BulkExportUnsupported();
+      const document = await this.readWithRetry(download, true, false);
+      this.throwIfAborted();
+      const records = bulkRecords(document);
+      const definitions = needsFieldDefinitions(records) ? await this.fieldDefinitionsMap() : undefined;
+      return normalizeBatchBulkIncidents(records, machineIds, definitions);
+    } finally {
+      if (!this.signal.aborted) {
+        await this.readWithRetry(
+          new URL(`${API_BASE}/export/${encodeURIComponent(exportId)}`),
+          false,
+          true,
+          { method: "DELETE" },
+        ).catch(() => {});
+      }
+    }
   }
   async *pages<T extends { id: string }>(
     path: string,
@@ -378,7 +536,7 @@ export async function loginAccount(
         },
         body,
         redirect: "manual",
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
       },
     );
   } catch {

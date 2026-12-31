@@ -118,7 +118,7 @@ export class PostgresIncidentStore implements IncidentStore {
   private pool: pg.Pool;
   private ready?: Promise<void>;
   constructor(connectionString: string) {
-    this.pool = new pg.Pool({ connectionString, max: 5, connectionTimeoutMillis: 5000,
+    this.pool = new pg.Pool({ connectionString, max: 12, connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30000, statement_timeout: 30000 });
     // Never log connection strings, credentials or database rows.
     this.pool.on('error', () => {});

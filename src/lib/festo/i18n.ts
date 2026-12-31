@@ -330,6 +330,7 @@ export function translate(text: string, language: Language): string {
       (_, n) => `已生成包含 ${n} 个维修任务的 CSV，请查看浏览器下载。`,
     ],
     [/^Reading incidents for (.+)…$/, (_, name) => `正在读取 ${name} 的故障记录…`],
+    [/^Running batch bulk export \((\d+) machines per batch\)…$/, (_, count) => `正在执行多设备分批批量导出（每批 ${count} 台设备）…`],
     [/^Reading bulk export for (.+)…$/, (_, name) => `正在批量读取 ${name} 的故障及维修记录…`],
     [/^Bulk export failed \((\d+)\)\. Using the standard query\.$/, (_, status) => `批量导出失败（${status}），正在自动使用标准查询。`],
     [/^Bulk export: (\d+) machines · Standard query: (\d+) machines$/, (_, bulk, standard) => `批量导出：${bulk} 台设备 · 标准查询：${standard} 台设备`],
@@ -372,10 +373,12 @@ export function translate(text: string, language: Language): string {
       (_, n) => `请等待至少 ${n} 秒后重试。`,
     ],
     [
-      /^Festo returned an error \((\d+)\) while (loading machines|reading bulk export|downloading bulk export|loading custom fields|reading incident list|reading incident details|reading API data)\. No results were exported\.$/,
+      /^Festo returned an error \((\d+)\) while (loading machines|reading bulk export|reading machine log export|reading export job|downloading bulk export|loading custom fields|reading incident list|reading incident details|reading API data)\. No results were exported\.$/,
       (_, status, operation) => `${({
         "loading machines": "加载设备列表",
         "reading bulk export": "读取批量导出",
+        "reading machine log export": "读取设备日志导出",
+        "reading export job": "读取批量导出任务",
         "downloading bulk export": "下载批量导出文件",
         "loading custom fields": "加载自定义栏位",
         "reading incident list": "读取故障列表",

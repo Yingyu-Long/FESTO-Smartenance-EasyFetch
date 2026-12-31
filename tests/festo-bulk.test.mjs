@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { API_BASE, FestoClient, FestoError, collectRepairs } from '../src/lib/festo/client.ts';
 import { BulkExportUnsupported, bulkDownloadUrl, bulkRecords, normalizeBulkIncidents, parseBulkDocument } from '../src/lib/festo/bulk-export.ts';
 import { filterExistingResult, toCsv } from '../src/lib/festo/shared.ts';
@@ -272,4 +273,76 @@ await test('HTTP error stages distinguish API operations without exposing reques
       return true;
     });
   }
+});
+
+await test('signed blob download bypasses Festo API rate limiter', async () => {
+  const blobUrl = 'https://festotest.blob.core.windows.net/exports/fast-incidents.json?sig=bypass';
+  const raw = incident();
+  raw.repairTasks[0].customFields = [];
+  let apiReturnedAt = 0;
+  let blobStartedAt = 0;
+  const { client } = mockClient((url) => {
+    if (url.href === blobUrl) {
+      blobStartedAt = Date.now();
+      return Response.json([raw]);
+    }
+    apiReturnedAt = Date.now();
+    return new Response(blobUrl);
+  });
+  const records = await client.bulkIncidents(machine.id);
+  assert.equal(records.length, 1);
+  assert.ok(apiReturnedAt > 0 && blobStartedAt >= apiReturnedAt);
+  // Festo API interval defaults to 350ms; unauthenticated Blob fetch must proceed immediately without waiting.
+  assert.ok(blobStartedAt - apiReturnedAt < 150, `Expected immediate Blob download, got ${blobStartedAt - apiReturnedAt}ms delay`);
+});
+
+await test('authenticated API concurrency cap limits Festo API while Blob downloads run in parallel', async () => {
+  let inFlightApi = 0;
+  let maxInFlightApi = 0;
+  let inFlightBlob = 0;
+  let maxInFlightBlob = 0;
+  const machines = [id(1), id(2), id(3)];
+  const client = new FestoClient('test-token', {
+    apiConcurrency: 1,
+    fetcher: async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'festotest.blob.core.windows.net') {
+        const machineId = url.searchParams.get('m');
+        inFlightBlob++;
+        maxInFlightBlob = Math.max(maxInFlightBlob, inFlightBlob);
+        await delay(550);
+        inFlightBlob--;
+        const rec = { ...incident(10), machine: { id: machineId, name: 'M', number: '1' } };
+        rec.repairTasks[0].customFields = [];
+        return Response.json([rec]);
+      }
+      inFlightApi++;
+      maxInFlightApi = Math.max(maxInFlightApi, inFlightApi);
+      await delay(25);
+      inFlightApi--;
+      const machineId = url.pathname.split('/')[5];
+      return new Response(`https://festotest.blob.core.windows.net/exports/data.json?m=${machineId}`);
+    },
+  });
+  const results = await Promise.all(machines.map((machineId) => client.bulkIncidents(machineId)));
+  assert.equal(results.length, 3);
+  assert.equal(maxInFlightApi, 1);
+  assert.ok(maxInFlightBlob >= 2, `Expected parallel Blob downloads, got maxInFlightBlob=${maxInFlightBlob}`);
+});
+
+await test('transient TimeoutError triggers retry and succeeds once Festo responds', async () => {
+  let attempts = 0;
+  const client = new FestoClient('test-token', {
+    requestTimeoutMs: 40,
+    fetcher: async (_url, init) => {
+      attempts++;
+      if (attempts <= 2) {
+        await delay(500, undefined, { signal: init.signal });
+      }
+      return Response.json({ items: [machine], total: 1 });
+    },
+  });
+  const list = await client.machines();
+  assert.equal(attempts, 3);
+  assert.deepEqual(list, [machine]);
 });

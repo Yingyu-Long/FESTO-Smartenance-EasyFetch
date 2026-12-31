@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { AUTH_POLICIES, errorMessage, FestoClient, FestoError, loginAccount, validateToken } from "./client.ts";
-import { syncDatabase } from "./cached-repairs.ts";
+import { resolveSyncConcurrency, syncDatabase } from "./cached-repairs.ts";
 import { accountKeyForVerifiedToken, getIncidentStore, type PostgresIncidentStore, type SyncRunProgressUpdate } from "./database.ts";
 import type { AutoSyncStatus, ResumableSyncRun, SyncResult, SyncRunSummary } from "./types.ts";
 
@@ -189,6 +189,7 @@ export interface RunScheduledSyncOptions {
   createClient?: (token: string, signal: AbortSignal) => FestoClient;
   mode?: "full" | "resume";
   maxResumeAgeMs?: number;
+  concurrency?: number;
 }
 
 export async function runScheduledSyncOnce(
@@ -226,6 +227,7 @@ export async function runScheduledSyncOnce(
             runId,
             mode: options.mode ?? "resume",
             maxResumeAgeMs: options.maxResumeAgeMs ?? SCHEDULED_RESUME_MAX_AGE_MS,
+            concurrency: options.concurrency ?? resolveSyncConcurrency(undefined, env),
             onProgressSnapshot: (snapshot) => {
               latestSnapshot = snapshot;
             },

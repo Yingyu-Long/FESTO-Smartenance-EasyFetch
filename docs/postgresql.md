@@ -47,15 +47,14 @@ npm run db:stop
 - 若上一次同步中途失败或取消，下一次可按断点水位 `checkpoint_since`（自动继承自上次任务起始时间，支持多次连续中断续传）跳过已完成且快照完整的设备，仅继续拉取剩余设备；也支持按“跳过最近 N 分钟内已更新设备”（`skipSyncedWithinMinutes`）做增量刷新。
 - 定时自动同步在 24 小时内重试或容器重启补偿时会自动启用断点续传，避免重复拉取同一批次已完成设备。
 
-## 服务端自动同步与 Docker 部署
+同步加速与限流控制：
+- **三层批量读取与并发同步**：同步数据库时优先尝试 **Export 2.0 多设备分批 JSON 导出**（`POST /export/incidents`，`fileType=Json`、`fileGrouping=Single`，每批 25 台设备异步生成并下载 Azure Blob）；若接口不可用或返回 500，则单次探测 `GET /machines/{id}/export/incidents` 与 `GET /machines/{id}/export/machineLogs?types=incident`；若全部不可用，由首个探测协程统一切换到高并发标准查询（`SYNC_CONCURRENCY=5`，可配 `1–10`；单设备内 6 路并发拉取 `/incidents/{id}` 详情，PostgreSQL 连接池 `max=12`）。
+- **API 并发与超时保护**：发往 `api.festo.com` 的鉴权请求默认支持 `FESTO_API_CONCURRENCY=8`（范围 `1–16`）个在途请求、基础间隔 `FESTO_REQUEST_INTERVAL_MS=100` ms（遇 HTTP 429 自动遵守 `Retry-After` 并退避翻倍）；常规 API 超时 `FESTO_REQUEST_TIMEOUT_MS=60000` ms，批量导出与 Blob 下载超时 `FESTO_BULK_TIMEOUT_MS=180000` ms，并在超时或临时 502/503/504 时自动重试最多 3 次。预签名 Azure Blob 下载不占用 API 并发槽位与限速器。
+- **消除写后多余回读**：单台设备事务提交成功（`applied !== false`）后直接复用内存中已校验的完整快照，跳过额外的全量 `jsonb_agg` 查库与 JSON 反序列化往返；仅在并发更新被更高版本抢先写入的极少见冲突场景才回读库内胜出快照。
 
-服务端通过独立常驻调度进程 `backend/db/sync-scheduler.mjs`（Docker Compose 中的 `sync` 服务）实现无人值守同步：
+## Docker 部署与命令行同步
 
-- **默认计划**：北京时间每月 `25` 日 `02:00`（`SYNC_DAYS_OF_MONTH=25`、`SYNC_TIME_UTC8=02:00`；如需每月多次也可设为逗号分隔日期如 `10,25`）。
-- **首次部署与漏跑补偿**：启用 `SYNC_CATCH_UP=true`（默认）时，若尚未执行过自动同步或因停机错过最近一次计划时间点，容器启动后会自动补跑一次。
-- **自动登录与长耗时续签**：在 `.env` 配置 `FESTO_SYNC_USERNAME` 与 `FESTO_SYNC_PASSWORD`（`FESTO_SYNC_POLICY=auto` 自动兼容两种官方 ROPC 策略）。同步耗时较长时会在令牌到期前或遇到 `401` 时自动续签。
-- **防重与重试**：通过 PostgreSQL 会话级咨询锁（`pg_try_advisory_lock`）防止并发重复执行；遇到临时网络或上游故障自动按 `SYNC_MAX_RETRIES` 与 `SYNC_RETRY_DELAY_SECONDS` 重试。
-- **手动触发单次服务端同步**：`npm run db:sync`（或容器内 `docker compose exec sync node backend/db/sync-db.mjs`）。
+Docker Compose（[docker-compose.yml](file:///Users/albertlong/Documents/GitHub/Easy-Fetch/docker-compose.yml)、[deploy/docker-compose.yml](file:///Users/albertlong/Documents/GitHub/Easy-Fetch/deploy/docker-compose.yml)）默认仅编排 `festo`（Web 应用与页面手动同步）和 `db`（PostgreSQL）两个服务，不启用后台定时 `sync` 容器。如需在宿主机通过命令行执行单次全量同步，可配置 `.env` 后运行 `npm run db:sync`。
 
 同步按设备提交。取消或失败时，已经同步成功的设备会保留新数据；未完成设备保留旧快照，下次同步重新读取。API 429 重试与原限流保护仍有效。批量接口不可用时回退标准分页和详情；不对全量缓存应用时间或状态过滤。读取故障详情失败时不能写入不完整快照。
 
